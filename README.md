@@ -39,16 +39,18 @@
 
 ```mermaid
 flowchart LR
-    CAM[D455] --> V[vision_node]
-    V -->|objects/detections| M[moving_drop.py]
-    UI[drop_ui.py] --> M
-    M --> D[Doosan 드라이버] --> ARM[E0509]
-    M --> L[DRL 상주 루프] -->|RS-485 Modbus| GR[그리퍼]
+    CAM[D455] --> V[vision]
+    V --> T[tracking] --> P[intercept_planner]
+    V -->|뚜껑 검출| P
+    P -->|도착 시각| R[robot_controller]
+    O[orchestrator] -.->|단계 지휘| V & T & P & R
+    R --> D[Doosan 드라이버] --> ARM[E0509]
+    R --> L[DRL 상주 루프] -->|RS-485 Modbus| GR[그리퍼]
 ```
 
-위 결과는 `tools/robot/`의 `moving_drop.py`로 냈습니다. vision 검출을 받아 로봇과 그리퍼를 직접 움직입니다.
+orchestrator가 검출, 파지, 대기, 계획, 투입, 판정을 차례로 지휘합니다. 실패하면 쥔 돌을 집었던 자리에 돌려놓고 멈춥니다.
 
-`src/`에는 orchestrator가 vision, tracking, planner, robot_controller를 단계별로 지휘하는 ROS 2 파이프라인이 있습니다. mock으로 한 사이클을 시험했고, 실제 로봇에는 아직 연결하지 않았습니다.
+위 결과는 같은 방식을 스크립트 하나로 묶은 `tools/robot/moving_drop.py`로 냈습니다. 파이프라인은 그 도착 예측, 시각, 판정 코드를 함께 쓰고, 가상 Doosan 드라이버로 전체 사이클을 시험했습니다. 실제 로봇에서는 아직 돌려 보지 않았습니다.
 
 | 패키지 | 역할 |
 |---|---|
@@ -89,6 +91,15 @@ export FASTRTPS_DEFAULT_PROFILES_FILE=$PWD/src/drop_bringup/config/fastdds_large
 ```bash
 ros2 launch dsr_bringup2 dsr_bringup2_rviz.launch.py mode:=real host:=<제어기 IP> model:=e0509 gui:=false
 ros2 launch drop_bringup camera.launch.py enable_depth:=false
+ros2 launch drop_bringup real.launch.py robot_backend:=doosan
+python3 tools/robot/drop_task.py --count 3
+```
+
+`robot_backend`를 빼면 로봇 없이 검출과 계획만, `fake`로 주면 팔만 시뮬레이션으로 돕니다. 처음에는 이 순서로 확인하세요. 현장 값은 `config/pipeline_site.yaml`과 `config/orchestrator_site.yaml`에 있습니다.
+
+`moving_drop.py`는 파이프라인 대신 이렇게 띄웁니다. 둘을 동시에 켜지 마세요.
+
+```bash
 ros2 launch drop_bringup replay.launch.py use_sim_time:=false rviz:=true vision_params_file:=config/vision_node.yaml
 tools/robot/drop_ui.sh    # 버튼 창: 한 개 옮기기, 전부 옮기기, 원위치, 중지
 ```
@@ -109,10 +120,11 @@ for pkg in orchestrator robot_control calibration tracking intercept_planner vis
 done
 ```
 
-장비 없이 돕니다.
+장비 없이 돕니다. 가상 드라이버 시험(`src/drop_bringup/test/test_site_pipeline.py`)은 `dsr_msgs2`가 빌드돼 있을 때만 돕니다.
 
 ## 한계
 
+- 그리퍼 pulse와 폭의 관계는 파지 위치와 여는 속도에서 낸 잠정값입니다.
 - `config/calib/`의 보정값은 이 현장 배치에서 잰 값이라, 장비를 옮기면 다시 재야 합니다.
 - 벨트가 약 58 mm/s보다 빠르면 접근이 늦어 그 바퀴는 건너뜁니다.
 - 뚜껑이 하나라 연속 모드에서는 두 바퀴에 하나씩 놓습니다.
