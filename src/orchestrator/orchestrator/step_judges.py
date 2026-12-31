@@ -225,6 +225,21 @@ def judge_wait_cap(m: WaitCapMeas, p: WaitCapParams) -> Judgement:
     ], metrics)
 
 
+def judge_wait_cap_intercept(m: WaitCapMeas, observation_min_count: int) -> Judgement:
+    """MODE_INTERCEPT의 WAIT_CAP. 남은 시간은 planner가 판정한다(TOO_LATE).
+
+    팔이 벨트를 따라가지 않으므로 벨트 속도의 맥동은 막지 않는다. 이미 찬 뚜껑은 이번 통과만 보낸다.
+    """
+    metrics = _metrics(track_observed=m.track_observed, observation_count=m.observation_count,
+                       stone_inside=m.stone_inside, stone_inside_valid=m.stone_inside_valid)
+    return _judge([
+        (not m.track_observed, WAIT, 'TRACK_NOT_OBSERVED'),
+        (m.observation_count < observation_min_count, WAIT, 'OBSERVATION_COUNT'),
+        (not m.stone_inside_valid, WAIT, 'CAP_STATE_UNKNOWN'),
+        (m.stone_inside, PASS_SKIP, 'CAP_NOT_EMPTY'),
+    ], metrics)
+
+
 # ---------------------------------------------------------------- PLAN_INTERCEPT
 @dataclass(frozen=True)
 class PlanMeas:

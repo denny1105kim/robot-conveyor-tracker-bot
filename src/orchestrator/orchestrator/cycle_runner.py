@@ -5,12 +5,12 @@ orchestrator_node는 ROS service·action 클라이언트로 SkillPort를 구현�
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Protocol
 
 from . import step_judges as sj
 from .abort_policy import AbortCtx, AbortParams, AbortTracker, Event, HARD_FAULTS
-from .common import (DYNAMIC_STATES, AbortLevel, Clock, Judgement, Mode, Result, State, le,
+from .common import (BELT_FOLLOWING_MODES, DYNAMIC_STATES, AbortLevel, Clock, Judgement, Mode, Result, State, le,
                      metrics_to_record)
 from .deadlines import effective_deadline
 from .state_machine import next_state
@@ -125,6 +125,7 @@ class OrchestratorCfg:
     step_timeout: dict
     abort: AbortParams
     watchdog: dict
+    intercept: dict = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, d: dict) -> 'OrchestratorCfg':
@@ -147,9 +148,14 @@ class OrchestratorCfg:
             step_timeout=dict(d['step_timeout']),
             abort=AbortParams.from_dict(d['abort']),
             watchdog=dict(d['watchdog']),
+            intercept=dict(d.get('intercept') or {}),
         )
 
-    def step_limit_s(self, state: State, max_passes: int = 0) -> float:
+    def step_limit_s(self, state: State, max_passes: int = 0, mode: Mode | None = None) -> float:
+        if mode is Mode.INTERCEPT:
+            key = {State.PLAN_INTERCEPT: 'plan_s'}.get(state, f'{state.name.lower()}_s')
+            if key in self.intercept:
+                return float(self.intercept[key])
         if state is State.WAIT_CAP:          # T_lap × (max_passes + 1)
             return float(self.step_timeout['lap_s']) * (max_passes + 1)
         return float(self.step_timeout[f'{state.name.lower()}_s'])
@@ -274,7 +280,7 @@ class CycleRunner:
         if c.cap is not None and state in (S.PLAN_INTERCEPT, S.APPROACH, S.SYNCHRONIZE, S.DESCEND,
                                            S.RELEASE):
             dynamic = c.cap.dynamic_deadline
-        step = self._cfg.step_limit_s(state) if limit is None else limit
+        step = self._cfg.step_limit_s(state, mode=c.goal.mode) if limit is None else limit
         # Released motion must finish cleanup even after the original cycle expires.
         if c.released and state in (S.RETREAT, S.VERIFY):
             return self._clock.ros_now() + step
@@ -293,6 +299,8 @@ class CycleRunner:
 
     def _do_precheck(self, c):
         m = self._port.status()
+        if c.goal.mode is Mode.INTERCEPT:             # 벨트를 따라가지 않는다: 맥동은 도착 예측이 흡수한다
+            m = replace(m, belt_steady=True)
         p = sj.PrecheckParams.from_dict(self._cfg.precheck, max_belt_speed_mps=c.goal.max_belt_speed_mps)
         return sj.judge_precheck(m, p), None          # 실패 시 시도하지 않고 IDLE
 
@@ -342,7 +350,10 @@ class CycleRunner:
                 j = (Judgement(Result.FAILED, sj.PASS_SKIP, {}, 'NO_TARGET') if waiting is None
                      else Judgement(Result.FAILED, sj.PASS_SKIP, waiting.metrics, waiting.detail))
                 break
-            j = sj.judge_wait_cap(obs.meas, self._cfg.wait_cap)
+            if g.mode is Mode.INTERCEPT:
+                j = sj.judge_wait_cap_intercept(obs.meas, int(self._cfg.intercept['observation_count_min_count']))
+            else:
+                j = sj.judge_wait_cap(obs.meas, self._cfg.wait_cap)
             if j.reason_code != sj.WAIT:
                 break
             waiting = j
@@ -358,7 +369,7 @@ class CycleRunner:
                 # 포트는 새 관측이 올 때까지(또는 deadline까지) 기다렸다가 돌려준다
                 obs = self._port.observe_cap(pass_end)
         if j.result is Result.OK:
-            c.cap = obs
+            c.cap = replace(obs, dynamic_deadline=None) if g.mode is Mode.INTERCEPT else obs
             return j, None
         if j.reason_code == sj.PASS_SKIP:
             return j, self._skip_pass(c)
@@ -372,11 +383,14 @@ class CycleRunner:
     def _do_plan_intercept(self, c):
         deadline = self._deadline(c, S.PLAN_INTERCEPT)
         j = _timeout('PLAN_DEADLINE')
+        params = self._cfg.plan
+        if c.goal.mode is Mode.INTERCEPT:
+            params = replace(params, time_margin_min_s=float(self._cfg.intercept['time_margin_min_s']))
         while self._clock.ros_now() < deadline:
             m = self._port.compute_intercept(deadline)
             if m is None:
                 break
-            j = sj.judge_plan_intercept(m, self._cfg.plan)
+            j = sj.judge_plan_intercept(m, params)
             if j.result is Result.OK:
                 return j, None
         # 동적 deadline까지 OK가 없으면 이번 통과를 보낸다(대기 자세, 동적 구간 아님)
@@ -388,19 +402,30 @@ class CycleRunner:
         단계·동적·사이클 deadline은 실행기가 cancel로 집행한다. 서버 쪽 deadline을 APPROACH 단계
         제한시간으로 주면 서버가 뒤 단계 도중에 스스로 TIMEOUT으로 끝난다.
         """
-        steps = [S.APPROACH, S.DESCEND, S.RELEASE, S.RETREAT]
-        if c.goal.mode is not Mode.STATIC:
+        steps = [S.APPROACH, S.RELEASE, S.RETREAT]
+        if c.goal.mode is not Mode.INTERCEPT:
+            steps.append(S.DESCEND)
+        if c.goal.mode in BELT_FOLLOWING_MODES:
             steps.append(S.SYNCHRONIZE)
-        return self._clock.ros_now() + sum(self._cfg.step_limit_s(s) for s in steps)
+        return self._clock.ros_now() + sum(self._cfg.step_limit_s(s, mode=c.goal.mode) for s in steps)
 
     def _do_approach(self, c):
         m = self._run_action(
             c, lambda d: self._port.place_start(c.goal.mode, d, goal_deadline=self._place_goal_deadline(c)),
             S.APPROACH, keeps_running=True)
         if m is None:
+            missed = self._pass_missed() if c.goal.mode is Mode.INTERCEPT else ''
+            if missed:                      # 팔이 출발하기 전에 보냈다: 다음 뚜껑을 기다린다
+                c.active_goal = False
+                return Judgement(Result.FAILED, sj.PASS_SKIP, {}, missed), self._skip_pass(c)
             return _timeout(), Event.STEP_TIMEOUT
         j = sj.judge_approach(m, self._cfg.approach)
         return j, self._fail_event(j)
+
+    def _pass_missed(self) -> str:
+        """controller가 출발 전에 이번 통과를 포기했으면 그 이유."""
+        fn = getattr(self._port, 'pass_missed', None)
+        return fn() if fn is not None else ''
 
     def _do_synchronize(self, c):
         fb = self._port.place_feedback('SYNCHRONIZE', self._deadline(c, S.SYNCHRONIZE))
@@ -442,7 +467,8 @@ class CycleRunner:
         return j, (Event.RETREAT_FAILED if j.result is not Result.OK else None)
 
     def _do_verify(self, c):
-        m = self._port.verify(self._deadline(c, S.VERIFY, self._cfg.verify.timeout_s))
+        limit = None if c.goal.mode is Mode.INTERCEPT else self._cfg.verify.timeout_s
+        m = self._port.verify(self._deadline(c, S.VERIFY, limit))
         j = sj.judge_verify(m if m is not None else sj.VerifyMeas(False, sj.VERDICT_UNKNOWN),
                             self._cfg.verify)
         c.verdict = j.detail or 'UNKNOWN'
@@ -517,7 +543,8 @@ class CycleRunner:
         if ok and c.tracker.level is L.L2:
             ok = bool(port.move_to_pose('safe', clock.ros_now() + p.abort_path_l2_s + 0.001))
         elif ok and c.tracker.level is L.L3:
-            ok = bool(port.safe_retreat(keep_sync=failed_state in DYNAMIC_STATES, place_back=True,
+            ok = bool(port.safe_retreat(keep_sync=(failed_state in DYNAMIC_STATES
+                                                   and c.goal.mode in BELT_FOLLOWING_MODES), place_back=True,
                                         deadline=clock.ros_now() + p.abort_path_l3_s + 0.001))
         if not ok:
             c.tracker._set(L.L4)

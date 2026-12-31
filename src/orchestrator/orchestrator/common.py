@@ -42,6 +42,11 @@ class Mode(IntEnum):
     STATIC = 0          # DropTask.MODE_STATIC
     PREDICTED = 1       # DropTask.MODE_PREDICTED
     SYNCHRONIZED = 2    # DropTask.MODE_SYNCHRONIZED
+    INTERCEPT = 3       # DropTask.MODE_INTERCEPT
+
+
+# 벨트를 따라가는 방식. 중단할 때 속도를 맞춘 채 올라가야 한다
+BELT_FOLLOWING_MODES = frozenset({Mode.PREDICTED, Mode.SYNCHRONIZED})
 
 
 class State(IntEnum):

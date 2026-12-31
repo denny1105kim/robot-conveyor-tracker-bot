@@ -14,8 +14,8 @@ import rclpy
 import yaml
 from intercept_planner.time_budget import evaluate_budget
 from drop_interfaces.action import DropTask, DynamicPlace, MoveToPose, PickStone, PlaceStone, SafeRetreat
-from drop_interfaces.msg import (BeltMotion, Heartbeat, ObjectDetection, ObjectDetectionArray, RobotStatus,
-                                 StepRecord, TaskStatus, TrackedObject, TrackedObjectArray)
+from drop_interfaces.msg import (BeltMotion, Heartbeat, InterceptPlan, ObjectDetection, ObjectDetectionArray,
+                                 RobotStatus, StepRecord, TaskStatus, TrackedObject, TrackedObjectArray)
 from drop_interfaces.srv import ComputeIntercept, DetectObjects, SelectTarget, Stop, VerifyDrop
 from geometry_msgs.msg import Point, Pose
 from lifecycle_msgs.msg import State as LcState
@@ -59,6 +59,18 @@ def _to_time(sec: float):
     return Time(sec=ns // 1_000_000_000, nanosec=ns % 1_000_000_000)
 
 
+def merge_config(base: dict, overlay: dict) -> dict:
+    """overlay를 base에 덮는다. base에 없는 키는 오타로 보고 거부한다."""
+    for key, value in overlay.items():
+        if key not in base:
+            raise ValueError(f'config_overlay: 알 수 없는 키 {key!r}')
+        if isinstance(base[key], dict) and isinstance(value, dict):
+            merge_config(base[key], value)
+        else:
+            base[key] = value
+    return base
+
+
 def metrics_of(fb) -> dict[str, float]:
     return dict(zip(fb.metric_keys, fb.metric_values))
 
@@ -89,6 +101,10 @@ class RosClock:
 
 class RosSkillPort:
     """SkillPort(cycle_runner.py)의 ROS 구현. 메서드는 작업 스레드에서 불리고 deadline(ROS 시각)까지 기다린다."""
+    # 집기 전에 도달할 수 없다고 끝난 이유. 다른 공깃돌이 있으면 그것을 집는다
+    UNREACHABLE_REASONS = ('UNREACHABLE', 'OUT_OF_WORKSPACE', 'IK_FAILED')
+    # MODE_INTERCEPT에서 팔이 출발하기 전에 통과를 보낸 이유(robot_control.intercept_place.SKIP_REASONS)
+    MISSED_PASS_REASONS = ('TOO_LATE', 'PLAN_STALE')
     FEEDBACK_DRAIN_S = 0.2   # 정상 result가 마지막 phase_done feedback보다 먼저 처리될 때 기다리는 시간
 
     def __init__(self, node: 'OrchestratorNode'):
@@ -117,6 +133,10 @@ class RosSkillPort:
         self._skipped_tracks: set[int] = set()
         self.static_cap = None         # MODE_STATIC 목표(robot_base Point)
         self.plan_id = 0
+        self.plan = None               # 지금 계획의 마지막 개정(InterceptPlan)
+        self._stones: list = []        # 집을 수 있는 다른 공깃돌 위치(도달할 수 없을 때 차례로 시도)
+        self._plan_refusal = None      # 마지막으로 남긴 계획 거절 (이유, track)
+        self._missed = ''              # 출발 전에 보낸 통과의 이유
         # ROS 시각 역행 횟수. 대상·계획을 고른 때의 값과 다르면 그 대상·계획을 쓰지 않는다
         self.clock_epoch = 0
         self._target_clock_epoch = self._plan_clock_epoch = 0
@@ -132,8 +152,9 @@ class RosSkillPort:
             self._triggered_faults = set()
             self._released = False
             self.drop_goal_handle = goal_handle
-        self.target = self.static_cap = None
+        self.target = self.static_cap = self.plan = None
         self.plan_id = 0
+        self._stones, self._missed = [], ''
         self._target_clock_epoch = self._plan_clock_epoch = self.clock_epoch
         self._pass_index = 0
         self._skipped_tracks = set()
@@ -329,20 +350,40 @@ class RosSkillPort:
         dets = list(r.detections)
         if not dets:
             return DetectResult(sj.DetectMeas(0, 0.0, False, math.inf, 0.0), self.clock.ros_now(), None)
-        d = dets[0]
-        others = [math.dist((d.position.x, d.position.y), (o.position.x, o.position.y)) for o in dets[1:]]
-        std = r.position_std[0] if r.position_std else math.inf
+        order = self._pick_order(dets)
+        if not order:                      # 보이지만 집을 수 있는 범위 밖이다
+            return DetectResult(sj.DetectMeas(0, 0.0, False, math.inf, 0.0), self.clock.ros_now(), None)
+        i, self._stones = order[0], [dets[k].position for k in order[1:]]
+        d = dets[i]
+        others = [math.dist((d.position.x, d.position.y), (o.position.x, o.position.y))
+                  for k, o in enumerate(dets) if k != i]
+        std = r.position_std[i] if i < len(r.position_std) else math.inf
         meas = sj.DetectMeas(stone_count=len(dets), confidence=d.confidence, position_valid=d.position_valid,
                              window_std_m=std, clearance_m=min(others) if others else 1.0)
         return DetectResult(meas, self.clock.ros_now(), d.position)
 
+    def _pick_order(self, dets) -> list[int]:
+        """집을 순서(검출 번호). `stone_region_m`이 있으면 그 안의 것만 로봇에 가까운 차례로, 없으면 검출 순서."""
+        region = list(self.n.node_cfg.get('stone_region_m') or [])
+        if not region:
+            return list(range(len(dets)))
+        x0, x1, y0, y1 = (float(v) for v in region)
+        inside = [i for i, d in enumerate(dets) if d.position_valid
+                  and x0 <= d.position.x <= x1 and y0 <= d.position.y <= y1]
+        return sorted(inside, key=lambda i: math.hypot(dets[i].position.x, dets[i].position.y))
+
     def pick_stone(self, target, deadline):
         p = self.n.node_cfg
-        goal = PickStone.Goal(target_position=target, approach_height=float(p['pick_approach_height_m']),
-                              grip_current_limit=int(p['pick_grip_current_ma']))
-        r = self._run_action('robot/pick_stone', goal, deadline)
-        if r is None:
-            return None
+        while True:
+            goal = PickStone.Goal(target_position=target, approach_height=float(p['pick_approach_height_m']),
+                                  grip_current_limit=int(p['pick_grip_current_ma']))
+            r = self._run_action('robot/pick_stone', goal, deadline)
+            if r is None:
+                return None
+            if r.holding or r.reason_code not in self.UNREACHABLE_REASONS or not self._stones:
+                break
+            self.n.get_logger().info(f'공깃돌 ({target.x:.3f}, {target.y:.3f}) {r.reason_code}: 다음 공깃돌')
+            target = self._stones.pop(0)
         left = self._call(DetectObjects, 'vision/detect_objects', deadline + 1.0,
                           region=ObjectDetection.REGION_MAT, object_class=ObjectDetection.CLASS_STONE)
         radius = float(p['stone_on_mat_radius_m'])
@@ -472,14 +513,18 @@ class RosSkillPort:
         if r is None:
             return None
         plan = r.plan
-        self.plan_id = plan.plan_id
+        self.plan_id, self.plan = plan.plan_id, plan
         self._plan_clock_epoch = clock_epoch
+        if r.result != 0 and (r.reason_code, track_id) != self._plan_refusal:
+            self._plan_refusal = (r.reason_code, track_id)       # 같은 뚜껑의 같은 이유는 한 번만 남긴다
+            self.n.get_logger().info(f'계획 거절: {r.reason_code} (track {track_id})')
         return sj.PlanMeas(plan_ok=r.result == 0 and plan.status == plan.OK, epoch_match=plan.target_epoch == epoch,
                            time_margin_s=plan.time_margin, position_std_m=plan.position_std,
                            valid_until=_t(plan.valid_until), now=self.clock.ros_now())
 
     def place_start(self, mode, deadline, goal_deadline=None):
         self._mode = mode
+        self._missed = ''
         c = self.n.cfg
         open_width = c.release.d_stone_max_m + c.release.delta_open_m
         if mode is Mode.STATIC:
@@ -522,6 +567,11 @@ class RosSkillPort:
         if fb is None:
             if self._result_future is not None and self._result_future.done():
                 r = self._result_future.result().result
+                if (phase == 'APPROACH' and r.reason_code in self.MISSED_PASS_REASONS
+                        and not getattr(r, 'released', False)):
+                    self._missed = r.reason_code
+                    self._goal = self._result_future = None        # 끝난 goal이다. 취소할 것이 없다
+                    return None
                 self._phase_miss(phase, f'phase 끝 feedback 전에 결과(result={r.result} reason={r.reason_code})',
                                  t0_ros, t0_steady)
                 self._terminal_fault(r)
@@ -540,6 +590,17 @@ class RosSkillPort:
         self.n.get_logger().warning(
             f'{phase} 끝 feedback 없음: {why}; 대기 ROS {now - t0_ros:.3f} s·steady {time.monotonic() - t0_steady:.3f} s; '
             f'마지막 feedback {last}; 장애 {fault}')
+
+    def pass_missed(self) -> str:
+        """controller가 팔을 움직이기 전에 이번 통과를 보냈으면 그 이유, 아니면 ''."""
+        missed, self._missed = self._missed, ''
+        return missed
+
+    def on_plan(self, plan) -> None:
+        """`drop/intercept_plan` 개정. 해제 시각은 마지막 유효한 개정의 값을 쓴다."""
+        if self.plan is not None and plan.plan_id == self.plan.plan_id and plan.status == plan.OK \
+                and plan.revision > self.plan.revision:
+            self.plan = plan
 
     def place_feedback(self, phase, deadline):
         m = self._phase_done(phase, deadline)
@@ -564,8 +625,12 @@ class RosSkillPort:
 
     def verify(self, deadline):
         track_id = self.target[0] if self.target else 0
+        fields = {}
+        if self._mode is Mode.INTERCEPT and self.plan is not None:
+            fields = {'release_time': self.plan.release_time,
+                      'x_min': self.plan.target_tcp_pose.position.x + float(self.n.cfg.intercept['verify_past_m'])}
         r = self._call(VerifyDrop, 'vision/verify_drop', deadline, cap_track_id=track_id,
-                       hold_time=float(self.n.node_cfg['verify_hold_s']))
+                       hold_time=float(self.n.node_cfg['verify_hold_s']), **fields)
         if r is None or r.result != 0:
             return None
         return sj.VerifyMeas(responded=True, verdict=r.verdict)
@@ -648,12 +713,17 @@ class OrchestratorNode(Node):
     def __init__(self, **kwargs):
         super().__init__('orchestrator_node', **kwargs)
         self.declare_parameter('config', '')
+        self.declare_parameter('config_overlay', '')     # config 위에 덮을 현장 값(YAML, 같은 구조의 일부)
         self.declare_parameter('calibration_id', '')
         self.declare_parameter('last_trial_json', '')
         self.declare_parameter('resume_reason', '')
         path = self.get_parameter('config').value or self._default_config()
         with open(path, encoding='utf-8') as fh:
             self.cfg_dict = yaml.safe_load(fh)
+        overlay = self.get_parameter('config_overlay').value
+        if overlay:
+            with open(overlay, encoding='utf-8') as fh:
+                merge_config(self.cfg_dict, yaml.safe_load(fh) or {})
         self.cfg = OrchestratorCfg.from_dict(self.cfg_dict)
         self.node_cfg = self.cfg_dict['node']
         self.budget = self.cfg_dict['budget']
@@ -688,6 +758,8 @@ class OrchestratorNode(Node):
                                  event_callbacks=no_sub_events())
         self.create_subscription(ObjectDetectionArray, 'objects/detections',
                                  lambda m: setattr(self, 'detections', m), DATA_QOS, event_callbacks=no_sub_events())
+        self.create_subscription(InterceptPlan, 'drop/intercept_plan', lambda m: self.port.on_plan(m), DATA_QOS,
+                                 event_callbacks=no_sub_events())
         self.srv_clients = {name: self.create_client(typ, name) for name, typ in (
             ('vision/detect_objects', DetectObjects), ('vision/verify_drop', VerifyDrop),
             ('tracking/select_target', SelectTarget), ('planner/compute_intercept', ComputeIntercept),
@@ -770,10 +842,13 @@ class OrchestratorNode(Node):
         for name in self.node_cfg['required_nodes']:
             if name in self.lifecycle and self.hb.lost(name):
                 self.port.raise_fault(HEARTBEAT_ROLE_EVENT.get(name, Event.HEARTBEAT_LOST))
+        # MODE_INTERCEPT는 해제점에서 그리퍼가 뚜껑을 가리는 것이 정상이고 벨트 속도를 따라가지 않는다
+        follows = getattr(self.port, '_mode_goal', None) is not Mode.INTERCEPT
         # 그리퍼·벨트·관측 신선도. 단계별 적용 구간은 watchdogs.cycle_watch_events
         for event in cycle_watch_events(self.state, self.port.released,
                                         gripper_fault=rs is not None and self.gripper_watch.fault(),
-                                        belt_unsteady=self.belt_watch.unsteady(), obs_stale=self._obs_stale()):
+                                        belt_unsteady=follows and self.belt_watch.unsteady(),
+                                        obs_stale=follows and self._obs_stale()):
             self.port.raise_fault(event)
 
     def _obs_stale(self) -> bool:

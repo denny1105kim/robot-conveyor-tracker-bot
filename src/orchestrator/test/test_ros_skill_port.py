@@ -210,3 +210,57 @@ def test_time_to_window_follows_current_track_not_selection():
         assert port._cap_obs().meas.t_to_window_s == pytest.approx(want), (x, v)
     n.tracked, n.tracked_seq = SimpleNamespace(tracks=[]), n.tracked_seq + 1
     assert port._cap_obs().meas.t_to_window_s == math.inf
+
+
+# ---------------------------------------------------------------- 공깃돌 선택·해제 시각·현장 설정
+def _det(x, y, valid=True):
+    return SimpleNamespace(position=SimpleNamespace(x=x, y=y), position_valid=valid)
+
+
+def test_pick_order_takes_the_nearest_stone_inside_the_region():
+    port = _port()
+    port.n.node_cfg = {'stone_region_m': [0.30, 0.75, -0.25, 0.02]}
+    dets = [_det(0.60, 0.047), _det(0.70, -0.05), _det(0.62, -0.05), _det(0.50, 0.0, valid=False)]
+    assert port._pick_order(dets) == [2, 1]
+    port.n.node_cfg = {}
+    assert port._pick_order(dets) == [0, 1, 2, 3]                # 범위를 안 주면 검출 순서 그대로
+
+
+def test_unreachable_stone_falls_back_to_the_next_one():
+    port = _port()
+    port.n.node_cfg = {'pick_approach_height_m': 0.05, 'pick_grip_current_ma': 150, 'stone_on_mat_radius_m': 0.01}
+    port.n.get_logger = lambda: SimpleNamespace(info=lambda m: None, warning=lambda m: None)
+    from geometry_msgs.msg import Point
+    near, far = Point(x=0.62), Point(x=0.70)
+    port._stones = [near]
+    tried = []
+
+    def action(name, goal, deadline):
+        tried.append(goal.target_position.x)
+        ok = goal.target_position.x == near.x
+        return SimpleNamespace(result=0 if ok else 1, reason_code='' if ok else 'UNREACHABLE', holding=ok,
+                               grip_width=0.0175, grip_current=149.0)
+    port._run_action, port._call = action, lambda *a, **k: None
+    assert port.pick_stone(far, 10.0).grip_width_m == 0.0175
+    assert tried == [far.x, near.x]
+
+
+def test_release_time_follows_only_valid_revisions_of_the_active_plan():
+    def plan(plan_id, revision, t, status=0):
+        return SimpleNamespace(plan_id=plan_id, revision=revision, release_time=t, status=status, OK=0)
+    port = _port()
+    port.on_plan(plan(3, 9, 1.0))
+    assert port.plan is None
+    port.plan = plan(3, 1, 10.0)
+    for p in (plan(3, 2, 10.5), plan(4, 7, 99.0), plan(3, 3, 0.0, status=4)):
+        port.on_plan(p)
+    assert port.plan.release_time == 10.5
+
+
+def test_site_overlay_changes_values_but_rejects_unknown_keys():
+    from orchestrator.orchestrator_node import merge_config
+    base = {'judge': {'release': {'delta_open_m': 0.004, 'open_tol_m': 0.001}}, 'node': {'x': 1}}
+    merge_config(base, {'judge': {'release': {'delta_open_m': 0.019}}})
+    assert base['judge']['release'] == {'delta_open_m': 0.019, 'open_tol_m': 0.001}
+    with pytest.raises(ValueError, match='delta_opne_m'):
+        merge_config(base, {'judge': {'release': {'delta_opne_m': 0.019}}})

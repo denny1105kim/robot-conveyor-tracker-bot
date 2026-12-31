@@ -519,3 +519,75 @@ def test_wait_cap_without_any_target_is_no_target(fake_clock, cfg):
     out = CycleRunner(port, fake_clock, cfg).run(replace(goal(), timeout_s=20.0))
     rec = next(r for r in out.records if r.step_name == 'WAIT_CAP')
     assert (rec.detail, rec.metric_keys) == ('NO_TARGET', [])
+
+
+# ---------------------------------------------------------------- 고정 해제점(MODE_INTERCEPT)
+SEQ_INTERCEPT = [s for s in SEQ_SYNC if s not in (S.SYNCHRONIZE, S.DESCEND)]
+
+
+class InterceptPort(FakeSkillPort):
+    """출발 전에 보낸 통과를 `missed`에 적힌 만큼 알리는 포트."""
+
+    def __init__(self, *a, missed=(), **kw):
+        super().__init__(*a, **kw)
+        self.missed = list(missed)
+        self._last = ''
+
+    def place_start(self, mode, deadline, goal_deadline=None):
+        self._last = self.missed.pop(0) if self.missed else ''
+        m = super().place_start(mode, deadline, goal_deadline)
+        return None if self._last else m
+
+    def pass_missed(self):
+        return self._last
+
+
+def run_intercept(fake_clock, cfg, script=None, max_passes=2, missed=()):
+    port = InterceptPort(fake_clock, script, missed=missed)
+    out = CycleRunner(port, fake_clock, cfg).run(goal(Mode.INTERCEPT, max_passes))
+    return port, out
+
+
+def test_intercept_skips_synchronize_and_descend(fake_clock, cfg):
+    port, out = run_intercept(fake_clock, cfg)
+    assert out.states == SEQ_INTERCEPT and out.result == 'SUCCESS'
+    assert ('DynamicPlace', {'mode': 'INTERCEPT'}) in port.calls
+
+
+def test_intercept_ignores_belt_pulsation_and_dynamic_deadline(fake_clock, cfg):
+    shaky = replace(M.OK_WAIT, belt_steady=False, speed_std_mps=0.02, observation_count=12, t_available_s=0.5)
+    script = {'status': [Reply(replace(M.OK_PRE, belt_steady=False), 0.0)],
+              'SelectTarget': [Reply(lambda p: CapObservation(shaky, p.clock.ros_now() + 0.1), 0.05)],
+              'DynamicPlace': [Reply(M.OK_APP, 6.0)]}
+    _, out = run_intercept(fake_clock, cfg, script)
+    assert out.result == 'SUCCESS'
+
+
+def test_intercept_passes_a_filled_cap(fake_clock, cfg):
+    full = replace(M.OK_WAIT, stone_inside=True)
+    script = {'SelectTarget': [Reply(wait_cap_obs(full), 0.05), Reply(wait_cap_obs(M.OK_WAIT), 0.05)]}
+    _, out = run_intercept(fake_clock, cfg, script)
+    assert (out.result, out.passes_skipped) == ('SUCCESS', 1)
+
+
+def test_pass_missed_before_departure_waits_for_the_next_cap(fake_clock, cfg):
+    port, out = run_intercept(fake_clock, cfg, missed=['TOO_LATE'])
+    assert (out.result, out.passes_skipped) == ('SUCCESS', 1)
+    assert out.states.count(S.APPROACH) == 2 and 'SafeRetreat' not in port.names()
+
+
+def test_missing_every_pass_puts_the_stone_back(fake_clock, cfg):
+    port, out = run_intercept(fake_clock, cfg, max_passes=1, missed=['TOO_LATE', 'PLAN_STALE'])
+    assert out.result == 'NOT_ATTEMPTED'
+    assert ('SafeRetreat', {'keep_sync': False, 'place_back': True, 'place_back_pose': 'mat'}) in port.calls
+
+
+def test_intercept_failure_over_the_belt_retreats_without_belt_sync(fake_clock, cfg):
+    port, out = run_intercept(fake_clock, cfg, {'DynamicPlace': [Reply(None, 1.0)]})
+    assert out.result == 'SAFE_ABORT'
+    assert ('SafeRetreat', {'keep_sync': False, 'place_back': True, 'place_back_pose': 'mat'}) in port.calls
+
+
+def test_belt_following_failure_still_keeps_sync(fake_clock, cfg):
+    _, port, _ = run(fake_clock, cfg, {'DynamicPlace': [Reply(None, 1.0)]})
+    assert ('SafeRetreat', {'keep_sync': True, 'place_back': True, 'place_back_pose': 'mat'}) in port.calls

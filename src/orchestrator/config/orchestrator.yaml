@@ -66,6 +66,16 @@ step_timeout:
   verify_s: 3.0
   lap_s: 30.0                          # T_lap, WAIT_CAP 제한시간 = lap_s × (max_passes + 1), TBD(실측 OFF-1)
 
+intercept:                             # MODE_INTERCEPT(고정 해제점). 이 값만 다른 방식과 다르다
+  observation_count_min_count: 10      # 약 0.35 s
+  time_margin_min_s: 0.0               # 필요한 시간은 planner intercept.lead_s가 이미 뺐다
+  plan_s: 1.0
+  approach_s: 12.0                     # 벨트 옆에서 도착을 기다리는 시간 포함
+  release_s: 5.0                       # 트리거 뒤 개방 확인까지
+  retreat_s: 10.0
+  verify_s: 8.0
+  verify_past_m: 0.02                  # 해제점에서 이만큼 지난 뚜껑부터 투입 여부를 센다
+
 abort:
   abort_path_l2_s: 10.0                # TBD(측정 G0·G2)
   abort_path_l3_s: 15.0                # TBD(측정 G0·G2)
@@ -88,6 +98,7 @@ node:                                  # orchestrator_node
   pick_grip_current_ma: 150            # TBD(측정 G0)
   stone_on_mat_radius_m: 0.01          # 파지 뒤 같은 자리에 공깃돌이 남았는지 보는 반경
   verify_hold_s: 1.0
+  stone_region_m: []                   # 집을 공깃돌의 robot_base 범위 [x0, x1, y0, y1]. 비면 거르지 않는다
   select_retry_s: 0.2                  # 대상 없음일 때 SelectTarget 재질의 간격
   detect_stable_window_s: 0.5         # DetectObjects 안정 창
   status_period_s: 0.1                 # TaskStatus 10 Hz
