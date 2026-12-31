@@ -324,25 +324,47 @@ def depth_image(stamp, filled=False, size=(200, 320)):
     return msg
 
 
-def _publish_pair(cn, pub, depth_pub, **kw):
-    """같은 stamp의 depth와 컬러. depth가 먼저 버퍼에 들어가도록 사이를 둔다."""
+STALL_S = 20.       # 공유 CI에서는 실행기가 몇 초씩 밀릴 때가 있다. 아래 시험은 시간이 아니라 순서와 결과를 본다
+
+
+def _publish_depth(node, depth_pub, msg):
+    """depth를 내고 노드가 받은 것을 확인한다(뒤따르는 컬러보다 먼저 버퍼에 들어가도록 순서를 고정)."""
+    mark = node._last_depth
+    depth_pub.publish(msg)
+    wait_for(lambda: node._last_depth != mark, STALL_S)
+
+
+def _publish_pair(node, cn, pub, depth_pub, **kw):
+    """같은 stamp의 depth와 컬러."""
     color = image(cn)
-    depth_pub.publish(depth_image(color.header.stamp, **kw))
-    time.sleep(.1)
+    _publish_depth(node, depth_pub, depth_image(color.header.stamp, **kw))
     pub.publish(color)
     return color
+
+
+def _until_beat(send, beats, detail):
+    """heartbeat detail에 원하는 상태가 보일 때까지 프레임을 다시 낸다(프레임이 끊기면 FRAME_STALE이 덮는다)."""
+    end = time.monotonic() + STALL_S
+    while time.monotonic() < end:
+        send()
+        recheck = time.monotonic() + .4
+        while time.monotonic() < recheck:
+            if any(b.detail.startswith(detail) for b in beats):
+                return
+            time.sleep(.02)
+    assert False, sorted({b.detail for b in beats})
 
 
 def test_depth_pairs_by_stamp_and_reports_height(depth_rig):
     node, cn, pub, _, ds, _ = depth_rig
     depth_pub = cn.create_publisher(Image, 'contract/depth', 1)
-    wait_for(lambda: depth_pub.get_subscription_count() == 1)
+    wait_for(lambda: depth_pub.get_subscription_count() == 1, STALL_S)
     assert node.trigger_configure().name == 'SUCCESS'
     assert node.trigger_activate().name == 'SUCCESS'
     for filled in (False, True):
         old = len(ds)
-        color = _publish_pair(cn, pub, depth_pub, filled=filled)
-        wait_for(lambda: len(ds) > old)
+        color = _publish_pair(node, cn, pub, depth_pub, filled=filled)
+        wait_for(lambda: len(ds) > old, STALL_S)
         out = ds[-1]
         assert out.header.stamp == color.header.stamp
         stone = next(d for d in out.detections if d.object_class == 1)
@@ -357,29 +379,22 @@ def test_depth_pairs_by_stamp_and_reports_height(depth_rig):
 def test_depth_missing_or_misaligned_falls_back_to_color(depth_rig):
     node, cn, pub, _, ds, beats = depth_rig
     depth_pub = cn.create_publisher(Image, 'contract/depth', 1)
-    wait_for(lambda: depth_pub.get_subscription_count() == 1)
+    wait_for(lambda: depth_pub.get_subscription_count() == 1, STALL_S)
     node.trigger_configure()
     node.trigger_activate()
 
-    def pump(send, detail):
-        """heartbeat에 detail이 보일 때까지 프레임을 계속 낸다(멈추면 FRAME_STALE이 덮는다)."""
-        end = time.monotonic() + 4.
-        while time.monotonic() < end and not any(b.detail.startswith(detail) for b in beats):
-            send()
-            time.sleep(.06)
-        assert any(b.detail.startswith(detail) for b in beats), sorted({b.detail for b in beats})
-
-    pump(lambda: pub.publish(image(cn)), 'DEPTH_UNPAIRED')              # depth 없이 컬러만
-    assert ds and len(ds[-1].detections) == 2
+    _until_beat(lambda: pub.publish(image(cn)), beats, 'DEPTH_UNPAIRED')       # depth 없이 컬러만
+    wait_for(lambda: bool(ds), STALL_S)
+    assert len(ds[-1].detections) == 2
     assert all(d.position_valid and not d.height_valid for d in ds[-1].detections)
 
     def misaligned():
         color = image(cn)
-        depth_pub.publish(depth_image(color.header.stamp, size=(100, 160)))   # 컬러와 크기가 다른 depth
-        time.sleep(.03)
+        _publish_depth(node, depth_pub, depth_image(color.header.stamp, size=(100, 160)))   # 컬러와 크기가 다른 depth
         pub.publish(color)
 
     old = len(ds)
-    pump(misaligned, 'DEPTH_INVALID')
-    assert len(ds) > old and len(ds[-1].detections) == 2
+    _until_beat(misaligned, beats, 'DEPTH_INVALID')
+    wait_for(lambda: len(ds) > old, STALL_S)
+    assert len(ds[-1].detections) == 2
     assert all(d.position_valid and not d.height_valid for d in ds[-1].detections)
