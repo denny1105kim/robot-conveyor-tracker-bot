@@ -664,10 +664,14 @@ class GripperAdapter:
             now = self.clock.steady_now()
             if now - t_cmd > cfg.response_timeout_s + EPS:
                 raise GripperFault('GRIPPER_TIMEOUT', detail=f'{now - t_cmd:.3f} s')
+            before = self._observe_loop()
             present = self._read_present_pulse()
             current = self._read_signed_word(self.addresses.present_current)
             self._check_error()
             counter = self._observe_loop()
+            if counter != before:
+                # 읽는 사이 새 표본이 올라왔다. 옛 값을 새 표본으로 세면 움직이는 중에도 멈춘 것으로 보인다
+                continue
             if motion_start is None and present != initial:
                 motion_start = now
             if not self._command_sample_ready(counter, seen):

@@ -298,3 +298,48 @@ def test_transport_import_only_in_adapter_and_tests():
         if re.search(r'GripperTransport', text):
             offenders.append(str(path.relative_to(root)))
     assert not offenders, offenders
+
+
+def test_grasp_does_not_mistake_a_sample_boundary_for_a_stall():
+    """위치를 읽은 직후 루프가 새 표본을 올리면(카운터만 새것) 같은 위치를 두 표본으로 세지 않는다."""
+    clock = FakeClock()
+
+    class Racy:
+        """읽기마다 10 ms가 걸리고 0.2 s마다 새 표본이 올라온다. 손가락은 150 pulse/s로 닫히다 661에서 막힌다."""
+        def __init__(self):
+            self.t0 = None
+
+        def _sample(self):
+            clock.advance(0.01)
+            return int((clock.steady_now() - 0.0) / 0.2)
+
+        def _pulse(self, k):
+            return 600 if self.t0 is None else int(min(661, 600 + 150 * max(0.0, k * 0.2 - self.t0)))
+
+        def read_register(self, address, count=1):
+            k = self._sample()
+            if address == MODBUS.present_position:
+                return self._pulse(k)
+            if address == MODBUS.present_current:
+                return 149 if self._pulse(k) >= 661 else 6
+            return {MODBUS.model_number: 35074, MODBUS.firmware_version: 12, MODBUS.operating_mode: 5}.get(address, 0)
+
+        def read_loop_counter(self):
+            return self._sample() & 255
+
+        def write_register(self, address, value): return True
+        def write_goal_position(self, pulse): return True
+        def start_resident_loop(self): return True
+
+        def trigger(self):
+            self.t0 = clock.steady_now()
+            return True
+
+    for phase in range(20):
+        clock.advance(0.01 * phase)
+        adapter = GripperAdapter(Racy(), PulseTable((450, 661, 750), (0.0372, 0.0175, 0.0092)), GripperCfg(
+            close_pulse=750, grasp_stall_pulse=3, response_timeout_s=8.0, loop_timeout_s=4.0, read_period_s=0.05),
+            clock, clock.advance)
+        adapter.startup_check()
+        res = adapter.close(150)
+        assert res.holding and abs(res.width_m - 0.0175) < 1e-3, phase
