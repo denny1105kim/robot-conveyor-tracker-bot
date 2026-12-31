@@ -34,8 +34,7 @@ def wait_for(predicate, timeout=4.):
     assert predicate(), 'timed out waiting for DDS observation'
 
 
-@pytest.fixture
-def rig(tmp_path):
+def _rig(tmp_path, extra=None):
     # 0.5 mm/px at the stone observation plane: ±0.6/1.2 px → σ=0.3/0.6 mm.
     extr = dict(calibration_id='contract', date='2026-11-09', residuals={'rms_m': 0.},
                 camera_profile=dict(serial='synthetic', width=320, height=200,
@@ -58,7 +57,7 @@ def rig(tmp_path):
     rclpy.init(context=context)
     node = VisionNode(context=context, parameter_overrides=[Parameter(k, value=v) for k, v in {
         'calibration_file': str(cal), 'mat_plane_file': str(plane), 'belt_plane_file': str(plane),
-        'detector_config_file': str(detector_file), 'image_topic': 'contract/image'}.items()])
+        'detector_config_file': str(detector_file), 'image_topic': 'contract/image', **(extra or {})}.items()])
     client_node = Node('vision_contract_client', context=context)
     pub = client_node.create_publisher(Image, 'contract/image', 1)
     detections, beats = [], []
@@ -91,6 +90,21 @@ def rig(tmp_path):
     node.destroy_node()
     client_node.destroy_node()
     context.shutdown()
+
+
+@pytest.fixture
+def rig(tmp_path):
+    yield from _rig(tmp_path)
+
+
+@pytest.fixture
+def depth_rig(tmp_path):
+    """depth_topic을 준 노드. 짝 대기 50 ms, depth가 채워졌다고 보면 stone_inside에 합친다.
+
+    테두리 높이는 현장값(22 mm)으로 둔다. 기본값(6 mm)이면 15 mm 돌이 테두리 위로 나와 이물로 본다.
+    """
+    yield from _rig(tmp_path, {'depth_topic': 'contract/depth', 'depth_wait_s': .05,
+                               'depth_inside_fusion': 'either', 'h_rim_m': .022})
 
 
 def request(client_node, seconds=2.):
@@ -293,3 +307,79 @@ def test_standard_ros_parameter_file_configures(rig):
     values = parameter_dict_from_yaml_file(str(path), target_nodes=['vision_node'])
     node.set_parameters([Parameter.from_parameter_msg(value) for value in values.values()])
     assert node.trigger_configure().name == 'SUCCESS'
+
+
+
+def depth_image(stamp, filled=False, size=(200, 320)):
+    """image()와 같은 장면의 정렬 depth(16UC1, mm). 카메라는 평면 위 0.5 m에서 내려다본다."""
+    h, w = size
+    mm = np.full((h, w), 500, np.uint16)
+    vs, us = np.mgrid[0:h, 0:w]
+    mm[(us - 80) ** 2 + (vs - 100) ** 2 <= 10 ** 2] = 485               # 공깃돌 윗면 15 mm
+    mm[(us - 240) ** 2 + (vs - 100) ** 2 <= 15 ** 2] = 498              # 뚜껑 바닥 2 mm
+    if filled:
+        mm[(us - 242) ** 2 + (vs - 99) ** 2 <= 8 ** 2] = 483            # 뚜껑 안 돌 윗면 17 mm
+    msg = Image(height=h, width=w, encoding='16UC1', step=w * 2, data=mm.tobytes())
+    msg.header.stamp = stamp
+    return msg
+
+
+def _publish_pair(cn, pub, depth_pub, **kw):
+    """같은 stamp의 depth와 컬러. depth가 먼저 버퍼에 들어가도록 사이를 둔다."""
+    color = image(cn)
+    depth_pub.publish(depth_image(color.header.stamp, **kw))
+    time.sleep(.1)
+    pub.publish(color)
+    return color
+
+
+def test_depth_pairs_by_stamp_and_reports_height(depth_rig):
+    node, cn, pub, _, ds, _ = depth_rig
+    depth_pub = cn.create_publisher(Image, 'contract/depth', 1)
+    wait_for(lambda: depth_pub.get_subscription_count() == 1)
+    assert node.trigger_configure().name == 'SUCCESS'
+    assert node.trigger_activate().name == 'SUCCESS'
+    for filled in (False, True):
+        old = len(ds)
+        color = _publish_pair(cn, pub, depth_pub, filled=filled)
+        wait_for(lambda: len(ds) > old)
+        out = ds[-1]
+        assert out.header.stamp == color.header.stamp
+        stone = next(d for d in out.detections if d.object_class == 1)
+        cap = next(d for d in out.detections if d.object_class == 2)
+        assert stone.height_valid and stone.height_m == pytest.approx(.015, abs=.0015)
+        assert cap.height_valid and cap.height_m == pytest.approx(.017 if filled else .002, abs=.0015)
+        assert stone.position_valid and cap.position_valid
+        # 컬러에는 뚜껑 안 돌이 없다. depth가 채워졌다고 볼 때만 stone_inside가 선다(depth_inside_fusion: either)
+        assert cap.stone_inside_valid and cap.stone_inside is filled
+
+
+def test_depth_missing_or_misaligned_falls_back_to_color(depth_rig):
+    node, cn, pub, _, ds, beats = depth_rig
+    depth_pub = cn.create_publisher(Image, 'contract/depth', 1)
+    wait_for(lambda: depth_pub.get_subscription_count() == 1)
+    node.trigger_configure()
+    node.trigger_activate()
+
+    def pump(send, detail):
+        """heartbeat에 detail이 보일 때까지 프레임을 계속 낸다(멈추면 FRAME_STALE이 덮는다)."""
+        end = time.monotonic() + 4.
+        while time.monotonic() < end and not any(b.detail.startswith(detail) for b in beats):
+            send()
+            time.sleep(.06)
+        assert any(b.detail.startswith(detail) for b in beats), sorted({b.detail for b in beats})
+
+    pump(lambda: pub.publish(image(cn)), 'DEPTH_UNPAIRED')              # depth 없이 컬러만
+    assert ds and len(ds[-1].detections) == 2
+    assert all(d.position_valid and not d.height_valid for d in ds[-1].detections)
+
+    def misaligned():
+        color = image(cn)
+        depth_pub.publish(depth_image(color.header.stamp, size=(100, 160)))   # 컬러와 크기가 다른 depth
+        time.sleep(.03)
+        pub.publish(color)
+
+    old = len(ds)
+    pump(misaligned, 'DEPTH_INVALID')
+    assert len(ds) > old and len(ds[-1].detections) == 2
+    assert all(d.position_valid and not d.height_valid for d in ds[-1].detections)

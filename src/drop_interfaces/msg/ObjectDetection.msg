@@ -19,3 +19,5 @@ bool position_valid
 bool occluded_partial             # 로봇 마스크와 겹침
 bool stone_inside                 # CLASS_CAP 전용: 뚜껑 원 안에 공깃돌이 보임
 bool stone_inside_valid           # CLASS_CAP 전용: false = 가림 등으로 판정 불가(stone_inside 무시)
+float32 height_m                  # depth로 잰 기준 평면(매트·벨트) 위 높이 [m]. STONE: 윗면, CAP: 뚜껑 안쪽 면(빈 뚜껑 ≈ 바닥)
+bool height_valid                 # false = depth 미사용·표본 부족(height_m 무시)

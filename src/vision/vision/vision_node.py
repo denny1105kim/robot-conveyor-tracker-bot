@@ -2,6 +2,10 @@
 
 Only the most recently received frame is retained while processing is busy.
 Calibration and all distances remain in robot_base SI coordinates.
+
+depth_topic을 주면 컬러에 정렬된 depth를 함께 받아 같은 노출의 컬러와 짝지어 pipeline에 넘긴다
+(높이, 가림 마스크, 뚜껑 안 판정). 짝이 없거나 depth가 깨졌으면 그 프레임은 컬러만으로 처리하고
+heartbeat detail에 DEPTH_UNPAIRED / DEPTH_INVALID를 남긴다. depth_topic이 비면 컬러만 쓴다.
 """
 from __future__ import annotations
 
@@ -26,13 +30,14 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import Header
 
+from .depth import DepthBuffer, DepthParams, DepthProjector, decode_depth
 from .detector import Roi, REGION_MAT, REGION_BELT, ColorModel, DetectParams, InsideParams
 from calibration.repo_paths import resolve_path
 
 from .geometry_files import load_geometry
 from .localizer import HeightParams
 from .node_shutdown import ShutdownGuard
-from .pipeline import CROP_MARGIN_PX, SceneConfig, process_frame
+from .pipeline import CROP_MARGIN_PX, DepthView, SceneConfig, process_frame
 from .stable_window import DetectionWindow, WindowParams
 
 
@@ -45,6 +50,10 @@ def stamp_s(stamp):
     return stamp.sec + stamp.nanosec * 1e-9
 
 
+def stamp_ns(stamp):
+    return stamp.sec * 10**9 + stamp.nanosec
+
+
 def detection_msg(index, detection):
     b = detection.blob
     return ObjectDetection(detection_id=index, region=b.region, object_class=b.object_class,
@@ -53,7 +62,8 @@ def detection_msg(index, detection):
             y=detection.position[1], z=detection.position[2]),
         position_cov=list(detection.position_cov), position_valid=detection.position_valid,
         occluded_partial=b.occluded_partial, stone_inside=detection.stone_inside,
-        stone_inside_valid=detection.stone_inside_valid)
+        stone_inside_valid=detection.stone_inside_valid, height_m=detection.height,
+        height_valid=detection.height_valid)
 
 
 class VisionNode(LifecycleNode):
@@ -79,11 +89,22 @@ class VisionNode(LifecycleNode):
         self._generation = 0
         self._scene = SceneConfig()
         self._window_params = WindowParams()
+        # depth는 구독 여부만 생성 때 정하고(image_topic과 같다) 임계값은 configure 때 읽는다
+        self._depth_enabled = bool(self.value('depth_topic'))
+        self._depth_buffer = DepthBuffer(0)
+        self._depth_params = DepthParams()
+        self._depth_wait_s = 0.
+        self._depth_alive_s = 0.
+        self._last_depth = None
+        self._projector = None
+        self._pending_at = 0.
+        self._depth_status = ''
         self._steady = Clock(clock_type=ClockType.STEADY_TIME)
         self._receive_group = MutuallyExclusiveCallbackGroup()
         self._process_group = MutuallyExclusiveCallbackGroup()
         self._service_group = MutuallyExclusiveCallbackGroup()
         self._heartbeat_group = MutuallyExclusiveCallbackGroup()
+        self._depth_group = MutuallyExclusiveCallbackGroup()
         self._det_pub = self.create_publisher(ObjectDetectionArray, 'objects/detections', qos(5),
             event_callbacks=PublisherEventCallbacks(use_default_callbacks=False))
         self._hb_pub = self.create_publisher(Heartbeat, 'system/heartbeat', qos(1),
@@ -91,6 +112,10 @@ class VisionNode(LifecycleNode):
         self.create_subscription(Image, self.value('image_topic'), self._receive, qos(1),
             callback_group=self._receive_group,
             event_callbacks=SubscriptionEventCallbacks(use_default_callbacks=False))
+        if self._depth_enabled:
+            self.create_subscription(Image, self.value('depth_topic'), self._receive_depth, qos(1),
+                callback_group=self._depth_group,
+                event_callbacks=SubscriptionEventCallbacks(use_default_callbacks=False))
         self.create_service(DetectObjects, 'vision/detect_objects', self._detect,
                             callback_group=self._service_group)
         self.create_timer(.005, self._process, callback_group=self._process_group, clock=self._steady)
@@ -134,6 +159,13 @@ class VisionNode(LifecycleNode):
             self._geometry = self._load_geometry()
             if self.value('frame_timeout_s') <= 0 or self.value('window_horizon_s') <= 0:
                 raise ValueError('timeouts and window horizon must be positive')
+            if self.value('depth_sync_tol_s') < 0 or self.value('depth_wait_s') < 0:
+                raise ValueError('depth sync tolerance and wait must be nonnegative')
+            self._depth_params = DepthParams.from_parameters(self.value)
+            self._depth_buffer = DepthBuffer(round(self.value('depth_sync_tol_s') * 1e9))
+            self._depth_wait_s = self.value('depth_wait_s')
+            self._depth_alive_s = self.value('frame_timeout_s')
+            self._projector = None                    # 보정이 바뀌면 광선 격자를 다시 만든다
             self._window = DetectionWindow(self.value('window_horizon_s'))
         except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
             self.get_logger().error(f'vision configuration: {exc}')
@@ -152,6 +184,9 @@ class VisionNode(LifecycleNode):
             self._generation += 1
             self._window.clear()
             self._pending = None
+            self._depth_buffer.clear()
+            self._last_depth = None
+            self._depth_status = ''
             self._last_frame = time.monotonic()
             self._processing_error = ''
             self.active = True
@@ -164,6 +199,7 @@ class VisionNode(LifecycleNode):
             self.active = False
             self.state_id = State.PRIMARY_STATE_INACTIVE
             self._pending = None
+            self._depth_buffer.clear()
             self._window.clear()
             self._condition.notify_all()
         return TransitionCallbackReturn.SUCCESS
@@ -171,6 +207,7 @@ class VisionNode(LifecycleNode):
     def on_cleanup(self, state):
         self.on_deactivate(state)
         self._geometry = None
+        self._projector = None
         self.state_id = State.PRIMARY_STATE_UNCONFIGURED
         return TransitionCallbackReturn.SUCCESS
 
@@ -182,13 +219,48 @@ class VisionNode(LifecycleNode):
     def _receive(self, msg):
         with self._condition:
             if self.active:
-                self._pending = msg
                 self._last_frame = time.monotonic()
+                if self._pending is None:
+                    self._pending_at = self._last_frame   # depth 대기는 처리 못 한 첫 프레임부터 센다
+                self._pending = msg
+
+    def _receive_depth(self, msg):
+        with self._condition:
+            if self.active:
+                self._depth_buffer.push(stamp_ns(msg.header.stamp), msg)
+                self._last_depth = time.monotonic()
+
+    def _depth_view(self, depth_msg, shape):
+        """짝지은 depth 메시지 → (DepthView 또는 None, 상태 문자열). depth 문제로 컬러 프레임을 버리지 않는다."""
+        if not self._depth_enabled or self._geometry is None:
+            return None, ''                           # 보정이 없으면 높이를 정의할 수 없다
+        if depth_msg is None:
+            return None, 'DEPTH_UNPAIRED'
+        try:
+            depth_m = decode_depth(depth_msg.data, depth_msg.height, depth_msg.width, depth_msg.step,
+                                   depth_msg.encoding, bool(depth_msg.is_bigendian))
+            if depth_m.shape != tuple(shape[:2]):
+                raise ValueError(f'depth {depth_m.shape[1]}x{depth_m.shape[0]} is not aligned to color '
+                                 f'{shape[1]}x{shape[0]}')
+            if self._projector is None or self._projector.shape != depth_m.shape:
+                self._projector = DepthProjector(self._geometry.cam, self._geometry.T_base_cam, depth_m.shape)
+        except ValueError as exc:
+            return None, f'DEPTH_INVALID: {exc}'
+        return DepthView(depth_m, self._projector, self._depth_params), ''
 
     def _process(self):
         with self._condition:
             if not self.active or self._pending is None:
                 return
+            depth_msg = None
+            if self._depth_enabled and self._geometry is not None:
+                depth_msg = self._depth_buffer.match(stamp_ns(self._pending.header.stamp))
+                now = time.monotonic()
+                # depth가 오고 있을 때만 같은 노출의 depth를 잠깐 기다린다(끊긴 depth 때문에 매 프레임 늦지 않게)
+                if (depth_msg is None and self._last_depth is not None
+                        and now - self._last_depth < self._depth_alive_s
+                        and now - self._pending_at < self._depth_wait_s):
+                    return
             msg, self._pending = self._pending, None
             generation = self._generation
         try:
@@ -201,7 +273,8 @@ class VisionNode(LifecycleNode):
             image = rows[:, :msg.width * 3].reshape(msg.height, msg.width, 3)
             if msg.encoding == 'rgb8':
                 image = image[:, :, ::-1].copy()
-            dets = process_frame(image, self._scene, self._geometry, None)
+            depth, depth_status = self._depth_view(depth_msg, image.shape)
+            dets = process_frame(image, self._scene, self._geometry, None, depth)
         except (ValueError, TypeError) as exc:
             with self._condition:
                 self._processing_error = f'FRAME_INVALID: {exc}'
@@ -210,6 +283,7 @@ class VisionNode(LifecycleNode):
             if not self.active or generation != self._generation:
                 return
             self._processing_error = ''
+            self._depth_status = depth_status
             self._image_seq += 1
             self._window.add(stamp_s(msg.header.stamp), dets)
             self._det_pub.publish(ObjectDetectionArray(
@@ -252,7 +326,7 @@ class VisionNode(LifecycleNode):
     def _heartbeat(self):
         with self._condition:
             self._heartbeat_seq += 1
-            detail = self._processing_error
+            detail = self._processing_error or self._depth_status
             if self.active and (self._last_frame is None or
                     time.monotonic() - self._last_frame > self.value('frame_timeout_s')):
                 detail = 'FRAME_STALE'
