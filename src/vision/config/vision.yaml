@@ -15,3 +15,16 @@ vision_node:
     presence_min_ratio: 0.8
     gate_m: 0.005
     span_tol_s: 0.05
+    # depth(선택). depth_topic이 비면 컬러만 쓴다. 컬러에 정렬된 depth여야 한다
+    # (realsense align_depth.enable:=true → .../aligned_depth_to_color/image_raw). 임계값은 현장 확정 전 제안값이다.
+    depth_topic: ''
+    depth_sync_tol_s: 0.02            # 컬러와 depth stamp 차 허용
+    depth_wait_s: 0.015               # depth가 오는 중일 때 짝을 기다리는 시간. 넘으면 그 프레임은 컬러만으로 처리한다
+    depth_range_min_m: 0.25
+    depth_range_max_m: 1.5
+    depth_occluder_height_m: 0.035    # 기준 평면에서 이보다 높으면 가림물(팔·손·그리퍼). 0.0이면 끈다
+    depth_fill_height_m: 0.007        # 뚜껑 바닥에서 이만큼 올라온 면이 있으면 채워진 것으로 본다
+    depth_fill_min_ratio: 0.15        # 뚜껑 안쪽 원에서 올라온 면의 최소 비율
+    depth_stone_height_min_m: 0.0     # 공깃돌 윗면 높이 허용 범위. 둘 다 0.0이면 높이로 거르지 않는다
+    depth_stone_height_max_m: 0.0
+    depth_inside_fusion: color        # color: stone_inside는 색 판정만 / either: depth가 채워졌다고 보면 true
