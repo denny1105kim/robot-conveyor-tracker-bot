@@ -1,12 +1,15 @@
 # conveyor-tracker-bot
 
 컨베이어 벨트 위를 도는 병뚜껑 안에 로봇팔로 공깃돌을 떨어뜨리는 프로젝트입니다.
-고정 카메라 한 대로 뚜껑의 위치와 속도를 재고, 뚜껑이 해제 지점에 도착하는 시각을 예측해서 그리퍼가 열리는 시간만큼 앞서 돌을 놓습니다. 벨트에 엔코더는 없고, 로봇도 벨트를 따라 움직이지 않습니다.
 
-- 로봇: Doosan E0509
-- 그리퍼: ROBOTIS RH-P12-RN(A)
-- 카메라: Intel RealSense D455 (벨트 위에서 내려다봄)
-- 소프트웨어: ROS 2 Jazzy, Python. 저장소 루트가 colcon 워크스페이스입니다.
+고정 카메라 한 대로 뚜껑의 위치와 속도를 재고, 뚜껑이 해제 지점에 도착하는 시각을 예측해 그리퍼가 열리는 시간만큼 앞서 돌을 놓습니다. 벨트에 엔코더는 없고, 로봇도 벨트를 따라 움직이지 않습니다.
+
+| 구성 | 내용 |
+|---|---|
+| 로봇 | Doosan E0509 |
+| 그리퍼 | ROBOTIS RH-P12-RN(A) |
+| 카메라 | Intel RealSense D455 (벨트 위에서 내려다봄) |
+| 소프트웨어 | ROS 2 Jazzy, Python. 저장소 루트가 colcon 워크스페이스입니다 |
 
 ## 시연
 
@@ -14,9 +17,11 @@
 |---|---|
 | ![한 사이클 4배속](media/cycle_4x.gif) | ![투입 순간](media/drop_closeup.gif) |
 
-- [한 개 옮기기](media/one_stone.mp4): 43초, 벨트 약 35 mm/s
-- [연속 모드로 두 개](media/two_stones_continuous.mp4): 벨트 약 51 mm/s
-- [연속 모드로 다섯 개, 2배속](media/five_stones_continuous_2x.mp4): 닿지 않는 돌 2개는 건너뜀, 벨트 약 55 mm/s
+| 영상 | 조건 |
+|---|---|
+| [한 개 옮기기](media/one_stone.mp4) | 43초, 벨트 약 35 mm/s |
+| [연속 모드로 두 개](media/two_stones_continuous.mp4) | 벨트 약 51 mm/s |
+| [연속 모드로 다섯 개, 2배속](media/five_stones_continuous_2x.mp4) | 닿지 않는 돌 2개는 건너뜀, 벨트 약 55 mm/s |
 
 버튼 창으로 "전부 옮기기"를 실행한 장면입니다. 실제 실행 기록을 로봇 없이 같은 시간 간격으로 다시 넣어 녹화했습니다.
 
@@ -33,7 +38,7 @@
 | 개방 신호 지연 | 계획 대비 3~8 ms |
 | 돌 하나당 시간 | 단건 약 40초, 연속 모드 약 21~23초 |
 
-성공 여부는 vision의 `stone_inside` 검출로 판정했고, 녹화 영상으로도 확인했습니다.
+성공 여부는 vision의 `stone_inside` 검출로 판정했고, 녹화 영상으로도 확인했습니다. 컬러 영상만 쓴 결과입니다.
 
 ## 동작 방식
 
@@ -69,7 +74,7 @@ flowchart LR
 | 패키지 | 역할 |
 |---|---|
 | `drop_interfaces` | msg, srv, action 정의 |
-| `vision` | 공깃돌·뚜껑 검출, 픽셀 → 로봇 좌표 변환, 뚜껑 안 돌 판정 |
+| `vision` | 공깃돌·뚜껑 검출, 픽셀 → 로봇 좌표 변환, 뚜껑 안 돌 판정, depth 높이·가림(선택) |
 | `tracking` | 칼만 필터로 뚜껑 위치·속도 추정, 벨트 속도 변화 검출 |
 | `intercept_planner` | 시간 예산과 해제 시각·위치 계산 |
 | `robot_control` | 로봇·그리퍼 지령, 단위 변환, 상주 루프, Doosan backend |
@@ -80,7 +85,14 @@ flowchart LR
 | `drop_bringup` | launch 파일과 통합 시험 |
 | `drop_sim` | 시뮬레이션 설정 자리 |
 
-사이클 단계는 `PRECHECK → DETECT_STONE → PICK_STONE → MOVE_STANDBY → WAIT_CAP → PLAN_INTERCEPT → APPROACH → SYNCHRONIZE → DESCEND → RELEASE → RETREAT → VERIFY` 순서입니다. 단계마다 제한시간과 판정이 있고, 실패하면 중단 등급(L1~L4)에 따라 후퇴하거나 정지합니다. 판단 로직은 ROS와 무관한 순수 Python 모듈에 두고 노드는 이를 감싸기만 해서, 대부분 ROS 없이 단위 시험이 가능합니다.
+사이클 단계는 다음 순서입니다.
+
+```
+PRECHECK → DETECT_STONE → PICK_STONE → MOVE_STANDBY → WAIT_CAP → PLAN_INTERCEPT
+         → APPROACH → SYNCHRONIZE → DESCEND → RELEASE → RETREAT → VERIFY
+```
+
+단계마다 제한시간과 판정이 있고, 실패하면 중단 등급(L1~L4)에 따라 후퇴하거나 정지합니다. 판단 로직은 ROS와 무관한 순수 Python 모듈에 두고 노드는 이를 감싸기만 해서, 대부분 ROS 없이 단위 시험이 가능합니다.
 
 ### 좌표계
 
@@ -99,7 +111,7 @@ world → robot_base (= base_link)
 config/                 현장 설정 (site.yaml, vision_node.yaml, calib/)
 src/                    ROS 2 패키지
 tools/robot/            현장 투입 도구 (moving_drop, 버튼 창, 녹화·분석)
-tools/bench/            장비 점검·측정 (카메라, 그리퍼, 스트림 지령)
+tools/bench/            장비 점검·측정 (카메라, 그리퍼, 스트림 지령, depth 평면 점검)
 tools/eval/             rosbag 녹화, 사이클 시간·통계
 tools/checks/           저장소 규약 검사
 tools/testing/          공통 pytest 설정과 노드 계약 시험
@@ -107,15 +119,43 @@ Hand-Eye-Calibration/   ROS 없이 도는 hand-eye 보정 CLI
 media/                  시연 영상
 ```
 
+## Depth 활용 (선택)
+
+`vision_node`에 `depth_topic`을 주면 컬러에 정렬된 depth를 같은 노출의 컬러와 짝지어 씁니다. 비워 두면(기본) 컬러만 씁니다.
+
+| 쓰임 | 내용 | 결과 |
+|---|---|---|
+| 높이 측정 | 보정 평면(매트·벨트) 위 높이. 공깃돌은 윗면, 뚜껑은 안쪽 면 | `ObjectDetection.height_m`, `height_valid` |
+| 가림 표시 | 대상물보다 높은 것(팔·손·그리퍼, 기본 35 mm 이상)과 겹친 검출 | `occluded_partial` |
+| 뚜껑 안 판정 | 바닥에서 7 mm 넘게 올라온 면이 안쪽 원의 15% 이상이면 채워진 것으로 봄 | `depth_inside_fusion: either`일 때 `stone_inside`에 합침 |
+| 높이로 거르기 | 색은 공깃돌인데 높이가 범위 밖인 검출을 버림 | `depth_stone_height_min_m`, `max_m`을 줄 때만 |
+| 평면 점검 | depth로 벨트·매트 평면을 맞춰 보정 평면과 비교 | `tools/bench/depth_plane_check.py` |
+
+위치(`position`)는 depth를 켜도 평면 교차로 구합니다. depth가 빠지거나 크기가 맞지 않는 프레임은 컬러만으로 처리하고 heartbeat `detail`에 `DEPTH_UNPAIRED` 또는 `DEPTH_INVALID`를 남깁니다.
+
+```bash
+# 카메라: 컬러에 정렬한 depth를 함께 발행 (depth 848x480, 컬러와 같은 stamp)
+ros2 launch drop_bringup camera.launch.py align_depth:=true
+
+# 인식: 현장 파라미터 + depth 항목
+ros2 launch drop_bringup replay.launch.py use_sim_time:=false rviz:=true vision_params_file:=config/vision_node_depth.yaml
+
+# 평면 점검: 카메라 노드를 끈 상태에서 정지 영상 한 쌍을 찍어 벨트 평면을 보정값과 비교
+python3 tools/bench/capture_d455.py shots belt-ref --depth
+python3 tools/bench/depth_plane_check.py --depth shots/belt-ref-depth.png --color shots/belt-ref.png --region belt
+```
+
+합성 depth 단위 시험과 노드 계약 시험까지 통과했고, 실제 D455 depth로는 아직 돌려 보지 않았습니다. 임계값은 모두 제안값입니다. 현장에서는 `depth_inside_fusion: color`로 두고 `height_m` 기록을 색 판정과 비교한 뒤 켜는 순서를 권합니다.
+
 ## 설치
 
-필요한 것:
-
-- Ubuntu 24.04, ROS 2 Jazzy
-- [doosan-robot2](https://github.com/doosan-robotics/doosan-robot2) (jazzy, `dsr_msgs2`, `dsr_bringup2`)
-- realsense-ros 4.58 이상
-- numpy, opencv, pyyaml
-- 그리퍼 펌웨어 V12 이상 (Modbus-RTU), E0509 플랜지 RS-485에 연결
+| 필요한 것 | 비고 |
+|---|---|
+| Ubuntu 24.04, ROS 2 Jazzy | |
+| [doosan-robot2](https://github.com/doosan-robotics/doosan-robot2) | jazzy, `dsr_msgs2`, `dsr_bringup2` |
+| realsense-ros | 4.58 이상 |
+| numpy, opencv, pyyaml | |
+| 그리퍼 펌웨어 | V12 이상 (Modbus-RTU), E0509 플랜지 RS-485에 연결 |
 
 ```bash
 source /opt/ros/jazzy/setup.bash
@@ -131,9 +171,13 @@ export ROS_DOMAIN_ID=40 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 export FASTRTPS_DEFAULT_PROFILES_FILE=$PWD/src/drop_bringup/config/fastdds_large_shm.xml
 ```
 
-## 실행 (실제 로봇)
+## 실행
 
-실제 로봇과 그리퍼가 움직입니다. 비상정지 버튼을 쥔 사람이 옆에 있을 때만 실행하세요. 터미널마다 위의 `source`와 `export`를 먼저 합니다.
+### 실제 로봇
+
+> 실제 로봇과 그리퍼가 움직입니다. 비상정지 버튼을 쥔 사람이 옆에 있을 때만 실행하세요.
+
+터미널마다 위의 `source`와 `export`를 먼저 합니다.
 
 ```bash
 # 1. 로봇 드라이버
@@ -158,7 +202,7 @@ tools/robot/drop_ui.sh
 
 속도(1, 1.5, 2배)는 집기·이동 구간에만 적용됩니다. 녹화를 켜면 `logs/<날짜>/`에 영상과 검출, 실행 기록이 남습니다. 중지 버튼은 움직이는 팔을 즉시 세우지 않으니, 즉시 정지는 비상정지 버튼으로 하세요.
 
-명령줄 실행:
+명령줄로도 실행할 수 있습니다.
 
 ```bash
 export PYTHONPATH=$PWD:$PYTHONPATH
@@ -168,9 +212,15 @@ python3 tools/robot/moving_drop.py --config config/site.yaml --execute --count 0
 python3 tools/robot/drop_analyze.py logs/run-01                                    # 녹화 판정
 ```
 
-주요 옵션은 `--drop-delay-s`(기본 0.6), `--release-open-pulse`(기본 450), `--x-offset-m`(기본 0.005), `--rel-x`(기본 0.670), `--speed-scale`입니다.
+| 옵션 | 기본값 |
+|---|---|
+| `--drop-delay-s` | 0.6 |
+| `--release-open-pulse` | 450 |
+| `--x-offset-m` | 0.005 |
+| `--rel-x` | 0.670 |
+| `--speed-scale` | |
 
-## 실행 (로봇 없이)
+### 로봇 없이
 
 ```bash
 # mock 세계와 mock 로봇으로 전체 파이프라인
@@ -194,15 +244,29 @@ done
 
 ## 한계와 주의
 
+**현장 배치**
 - `config/calib/`의 보정값은 이 현장 배치에서 잰 값입니다. 장비를 옮기면 `calibration` 패키지와 `Hand-Eye-Calibration/`으로 다시 잽니다.
+- `tracking.yaml`의 `T_base_conveyor`는 이 현장 배치로 보정하지 않았습니다. 실시간 인식을 띄우면 tracker가 "관측 구간 밖 검출" 경고를 내지만, 현장 투입 도구는 tracker를 쓰지 않아 동작에는 영향이 없습니다.
+
+**벨트와 검출**
 - 벨트가 약 58 mm/s보다 빠르면 접근이 늦어 해당 통과를 보냅니다. 뚜껑이 처음 보인 뒤 도착까지 약 2초가 필요합니다.
 - 벨트에 뚜껑이 하나뿐이라 놓는 간격은 벨트 한 바퀴의 배수입니다. 연속 모드에서는 두 바퀴에 하나씩 놓습니다.
 - 매트 위에 손이 있으면 돌이 검출되지 않습니다. 매트와 벨트 사이의 빨간 LED가 돌로 잘못 잡힐 수 있어 y > 0.02 m의 매트 검출은 버립니다. 초록 돌은 뚜껑 안 판정이 흔들릴 수 있습니다.
-- 그리퍼 파지 전류는 150 mA, 동작 범위는 0~750 pulse입니다. 펌웨어와 통신 설정(Protocol, ID, 통신 속도)은 바꾸지 않습니다.
-- `tracking.yaml`의 `T_base_conveyor`는 이 현장 배치로 보정하지 않았습니다. 실시간 인식을 띄우면 tracker가 "관측 구간 밖 검출" 경고를 내지만, 현장 투입 도구는 tracker를 쓰지 않아 동작에는 영향이 없습니다.
-- ROS 2 파이프라인은 mock 시험에서 한 사이클이 전부 돌지만, 실제 로봇은 아직 이 경로로 움직이지 않았습니다. Doosan backend를 `robot_controller_node`에 연결하는 일이 남아 있습니다.
 
-## Collaborator
+**그리퍼**
+- 파지 전류는 150 mA, 동작 범위는 0~750 pulse입니다. 펌웨어와 통신 설정(Protocol, ID, 통신 속도)은 바꾸지 않습니다.
+
+**Depth**
+- 실제 카메라로 검증하지 않았습니다.
+- D455의 최소 측정 거리는 1280×720에서 약 52 cm인데 벨트면이 카메라에서 0.52~0.55 m라, depth는 848×480(`camera.launch.py` 기본값)으로 받습니다.
+- 뚜껑 테두리 벽은 얇아 depth로 재지 않고, 카메라에 아주 가까운 물체는 depth가 비어 가림으로 잡히지 않습니다.
+- 벨트 ROI 안에 레일처럼 35 mm보다 높은 구조물이 있으면 가림으로 잡힙니다. `depth_occluder_height_m`를 조정하거나 0.0으로 끕니다.
+- `ObjectDetection.msg`에 `height_m`, `height_valid`가 추가되어, 이전 정의로 녹화한 `objects/detections`는 새 빌드에서 읽을 수 없습니다. 재생 launch는 영상 토픽만 재생하므로 영향이 없습니다.
+
+**ROS 2 파이프라인**
+- mock 시험에서 한 사이클이 전부 돌지만, 실제 로봇은 아직 이 경로로 움직이지 않았습니다. Doosan backend를 `robot_controller_node`에 연결하는 일이 남아 있습니다.
+
+## 팀
 
 <div align="center">
 <table>
