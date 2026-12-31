@@ -28,6 +28,7 @@ class Mode(IntEnum):
     STATIC = 0
     PREDICTED = 1
     SYNCHRONIZED = 2
+    INTERCEPT = 3                      # fixed_release.py가 계획한다
 
 
 @dataclass(frozen=True)

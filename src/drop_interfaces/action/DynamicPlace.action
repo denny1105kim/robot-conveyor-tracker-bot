@@ -4,7 +4,7 @@ uint32 step_id
 builtin_interfaces/Time deadline   # ROS 시각. 지나면 서버가 스스로 중단하고 TIMEOUT
 uint32 plan_id
 uint32 target_epoch
-uint8 mode                        # DropTask.MODE_PREDICTED / MODE_SYNCHRONIZED
+uint8 mode                        # DropTask.MODE_PREDICTED / MODE_SYNCHRONIZED / MODE_INTERCEPT
 float64 e_xy_max                  # 해제 게이트 [m]
 float64 v_rel_max                 # 해제 게이트 [m/s]
 float64 tau_max                   # COASTING 허용 시간 [s]

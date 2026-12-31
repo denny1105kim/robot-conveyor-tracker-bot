@@ -20,9 +20,14 @@ class PlanSession:
         self._request = None
         self._next_id = 1
 
-    def compute(self, track: TrackState | None, now: float, req: PlanRequest) -> Plan:
+    def next_id(self) -> int:
+        """계획 번호는 노드 수명 동안 하나뿐이다(고정 해제점 계획도 같은 번호열을 쓴다)."""
         plan_id = self._next_id
         self._next_id += 1
+        return plan_id
+
+    def compute(self, track: TrackState | None, now: float, req: PlanRequest) -> Plan:
+        plan_id = self.next_id()
         reply = compute_plan(track, now, req, self.params)
         self.active = None
         self._request = req

@@ -9,7 +9,7 @@ uint32 revision
 uint32 target_track_id            # 병뚜껑 track
 uint32 target_epoch
 builtin_interfaces/Time source_state_stamp
-builtin_interfaces/Time release_time
+builtin_interfaces/Time release_time   # 해제 시각. MODE_INTERCEPT는 뚜껑이 해제점에 도착하는 예상 시각(개정마다 갱신)
 builtin_interfaces/Time valid_until
 geometry_msgs/Pose target_tcp_pose        # release_time의 해제 직전 TCP 목표(파지 오프셋 반영)
 geometry_msgs/Vector3 target_velocity     # 동기화할 선속도 [m/s]

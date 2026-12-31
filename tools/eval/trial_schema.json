@@ -75,7 +75,7 @@
     },
     "mode": {
       "type": "string",
-      "enum": ["MODE_STATIC", "MODE_PREDICTED", "MODE_SYNCHRONIZED"]
+      "enum": ["MODE_STATIC", "MODE_PREDICTED", "MODE_SYNCHRONIZED", "MODE_INTERCEPT"]
     },
     "belt_speed_ref_mps": {
       "type": "number"

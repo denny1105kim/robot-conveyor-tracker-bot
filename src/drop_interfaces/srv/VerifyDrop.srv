@@ -4,6 +4,8 @@ uint32 step_id
 builtin_interfaces/Time deadline   # ROS 시각. 지나면 서버가 스스로 중단하고 TIMEOUT
 uint32 cap_track_id
 float64 hold_time       # [s]
+builtin_interfaces/Time release_time   # 개방 시각. 이 뒤의 영상만 센다
+float64 x_min                          # robot_base x가 이보다 큰(그리퍼 아래를 벗어난) 뚜껑만 센다 [m]
 ---
 # 공통 결과 코드
 uint8 OK=0

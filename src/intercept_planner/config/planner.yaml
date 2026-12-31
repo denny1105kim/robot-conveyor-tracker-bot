@@ -21,5 +21,19 @@
     "tcp_offset_m": [0.0, 0.0]
   },
   "uncertainty": {"position_std_max_m": 0.00325},
+  "intercept": {
+    "aim_x_m": 0.67,
+    "release_x_max_m": 0.685,
+    "x_offset_m": 0.005,
+    "y_offset_m": 0.0,
+    "release_above_rim_m": 0.1806,
+    "lead_s": 1.9,
+    "pass_x_min_m": 0.56,
+    "pass_x_max_m": 0.76,
+    "roller_end_x_m": 0.56,
+    "history_s": 60.0,
+    "hold_after_arrival_s": 5.0,
+    "track_gate_m": 0.04
+  },
   "T_base_conveyor": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
 }

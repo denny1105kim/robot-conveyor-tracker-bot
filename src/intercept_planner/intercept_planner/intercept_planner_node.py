@@ -7,7 +7,7 @@ import yaml
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from builtin_interfaces.msg import Time
-from drop_interfaces.msg import Heartbeat, InterceptPlan, TrackedObjectArray
+from drop_interfaces.msg import Heartbeat, InterceptPlan, ObjectDetection, ObjectDetectionArray, TrackedObjectArray
 from drop_interfaces.srv import ComputeIntercept
 from geometry_msgs.msg import Point, Pose, Quaternion, Vector3
 from lifecycle_msgs.msg import State
@@ -18,7 +18,8 @@ from rclpy.lifecycle import LifecycleNode, TransitionCallbackReturn
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from std_msgs.msg import Header
 from visualization_msgs.msg import Marker
-from .intercept import PlannerParams, PlanRequest
+from .fixed_release import FixedReleaseParams, FixedReleasePlanner, FixedReleaseSession
+from .intercept import Mode, PlannerParams, PlanRequest
 from .node_shutdown import ShutdownGuard
 from .plan_session import PlanSession
 from .prediction import TrackState
@@ -43,6 +44,7 @@ class InterceptPlannerNode(LifecycleNode):
         super().__init__('intercept_planner_node', **kwargs)
         cfg = yaml.safe_load((Path(get_package_share_directory('intercept_planner'))/'config/planner.yaml').read_text())
         self._keys = {}
+        self._intercept_keys = {}
         for section,value in cfg.items():
             if section == 'unitless':
                 continue
@@ -51,12 +53,16 @@ class InterceptPlannerNode(LifecycleNode):
                     if isinstance(default,list):
                         default = list(map(float,default))
                     self.declare_parameter(f'{section}.{key}', default)
-                    self._keys[key] = f'{section}.{key}'
+                    if section == 'intercept':
+                        self._intercept_keys[key] = f'{section}.{key}'
+                    else:
+                        self._keys[key] = f'{section}.{key}'
             else:
                 self.declare_parameter(section,list(np.asarray(value,dtype=float).ravel()))
         self.active = False
         self.state_id = State.PRIMARY_STATE_UNCONFIGURED
         self.session = PlanSession(PlannerParams())
+        self.fixed = FixedReleaseSession(FixedReleasePlanner())     # MODE_INTERCEPT
         self._tracks = {}
         self._epoch = 0
         self._last_clock = None
@@ -70,6 +76,8 @@ class InterceptPlannerNode(LifecycleNode):
         self._marker_pub = self._publisher(Marker,'drop/predicted_marker',1,False)
         self._hb_pub = self._publisher(Heartbeat,'system/heartbeat',1)
         self.create_subscription(TrackedObjectArray,'objects/tracked',self._tracked,qos(5),
+            event_callbacks=SubscriptionEventCallbacks(use_default_callbacks=False))
+        self.create_subscription(ObjectDetectionArray,'objects/detections',self._detections,qos(5),
             event_callbacks=SubscriptionEventCallbacks(use_default_callbacks=False))
         self.create_service(ComputeIntercept,'planner/compute_intercept',self._compute)
         self.create_timer(.02,self._tick,clock=self._steady)
@@ -93,6 +101,9 @@ class InterceptPlannerNode(LifecycleNode):
                 raise ValueError('T_base_conveyor must be a rigid transform')
             self.session.params = PlannerParams(**{k:self.value(v) for k,v in self._keys.items()},
                 T_base_conveyor=transform,current_epoch=self._epoch)
+            self.fixed.expire('NODE_CONFIGURED')
+            self.fixed.planner = FixedReleasePlanner(FixedReleaseParams(
+                **{k:self.value(v) for k,v in self._intercept_keys.items()}))
         except (ValueError,TypeError) as exc:
             self.get_logger().error(str(exc))
             return TransitionCallbackReturn.FAILURE
@@ -109,6 +120,8 @@ class InterceptPlannerNode(LifecycleNode):
         self.active = False
         self.state_id = State.PRIMARY_STATE_INACTIVE
         self.session.expire('NODE_INACTIVE')
+        self.fixed.expire('NODE_INACTIVE')
+        self.fixed.planner.clear()
         self._tracks.clear()
         return TransitionCallbackReturn.SUCCESS
 
@@ -128,9 +141,10 @@ class InterceptPlannerNode(LifecycleNode):
         now = self.get_clock().now().nanoseconds*1e-9
         if self._jumped or (self._last_clock is not None and now < self._last_clock):
             self._tracks.clear()
-            reply = self.session.expire('CLOCK_RESET')
-            if self.active:
-                self._publish(reply)
+            self.fixed.planner.clear()
+            for reply in (self.session.expire('CLOCK_RESET'),self.fixed.expire('CLOCK_RESET')):
+                if self.active:
+                    self._publish(reply)
         self._jumped = False
         self._last_clock = now
         return now
@@ -153,6 +167,23 @@ class InterceptPlannerNode(LifecycleNode):
         if active is not None:
             self._publish(self.session.update(self._tracks.get(active.target_track_id),now,
                                               current_epoch=self._epoch))
+        active = self.fixed.active
+        if active is not None:
+            self._publish(self.fixed.update(self._tracks.get(active.target_track_id),now,self._epoch,
+                                            *self._transform_and_quat()))
+
+    def _detections(self,msg):
+        """벨트 위 뚜껑의 검출 위치. MODE_INTERCEPT의 도착 시각은 track이 아니라 이 값으로 맞춘다."""
+        if not self.active or msg.header.frame_id != 'robot_base':
+            return
+        self._check_clock()
+        self.fixed.planner.observe(seconds(msg.header.stamp),
+            [(d.position.x,d.position.y,d.position.z) for d in msg.detections
+             if d.object_class == ObjectDetection.CLASS_CAP and d.region == ObjectDetection.REGION_BELT
+             and d.position_valid])
+
+    def _transform_and_quat(self):
+        return self.session.params.T_base_conveyor,self.session.params.tool_quat_xyzw
 
     def _compute(self,req,res):
         if not self.active:
@@ -165,7 +196,13 @@ class InterceptPlannerNode(LifecycleNode):
             return res
         request = PlanRequest(req.target_track_id,req.target_epoch,req.mode,deadline or math.inf,
                               seconds(req.earliest_release))
-        reply = self.session.compute(self._tracks.get(req.target_track_id),now,request)
+        track = self._tracks.get(req.target_track_id)
+        self.fixed.expire('SUPERSEDED')
+        if req.mode == Mode.INTERCEPT:
+            self.session.expire('SUPERSEDED')
+            reply = self.fixed.compute(self.session.next_id(),track,now,request,self._epoch,*self._transform_and_quat())
+        else:
+            reply = self.session.compute(track,now,request)
         res.result,res.reason_code = int(reply.result),reply.reason_code
         if reply.plan is not None:
             res.plan = self._message(reply.plan)
@@ -190,17 +227,20 @@ class InterceptPlannerNode(LifecycleNode):
         now = self._check_clock()
         if self.active:
             self._publish(self.session.update(None,now,current_epoch=self._epoch))
+            if self.fixed.active is not None and now > self.fixed.active.valid_until:
+                self._publish(self.fixed.expire('PLAN_EXPIRED'))
 
     def _marker(self):
         if not self.active:
             return
         marker = Marker(header=Header(stamp=self.get_clock().now().to_msg(),frame_id='robot_base'),
                         ns='intercept',id=0,type=Marker.SPHERE)
-        if self.session.active is None:
+        active = self.session.active or self.fixed.active
+        if active is None:
             marker.action = Marker.DELETE
         else:
             marker.action = Marker.ADD
-            marker.pose = self._message(self.session.active).target_tcp_pose
+            marker.pose = self._message(active).target_tcp_pose
             marker.scale = Vector3(x=.02,y=.02,z=.02)
             marker.color.r,marker.color.g,marker.color.a = 1.,.5,1.
         self._marker_pub.publish(marker)

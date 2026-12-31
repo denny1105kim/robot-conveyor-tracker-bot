@@ -2,6 +2,7 @@
 uint8 MODE_STATIC=0               # 정지 벨트
 uint8 MODE_PREDICTED=1            # 예측 해제점 + 짧은 속도 일치 구간
 uint8 MODE_SYNCHRONIZED=2         # 지속 갱신 목표 + 속도 동기 추종
+uint8 MODE_INTERCEPT=3            # 고정 해제점: 벨트 옆에서 기다렸다가 도착 시각에 맞춰 놓는다(벨트를 따라가지 않음)
 uint8 mode
 float64 max_belt_speed            # 이 속도를 넘으면 시도하지 않음 [m/s]
 float64 timeout                   # 사이클 제한시간 [s]

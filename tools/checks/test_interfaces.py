@@ -82,6 +82,7 @@ def test_interface_constants_match_spec():
     assert drop_goal.MODE_STATIC == 0
     assert drop_goal.MODE_PREDICTED == 1
     assert drop_goal.MODE_SYNCHRONIZED == 2
+    assert drop_goal.MODE_INTERCEPT == 3
 
     drop_res = act_mod.DropTask.Result
     assert drop_res.SUCCESS == 0
