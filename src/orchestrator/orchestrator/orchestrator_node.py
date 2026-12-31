@@ -40,7 +40,8 @@ from .watchdogs import (BeltSteadyMonitor, ClockMonitor, FreshnessMonitor, Gripp
 
 DATA_QOS = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE)
 HB_QOS = QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE)
-STATUS_QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+# 비동기 발행(drop.launch.py)에서는 이력이 1이면 짧은 단계가 전송되기 전에 다음 상태로 덮인다
+STATUS_QOS = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE,
                         durability=DurabilityPolicy.TRANSIENT_LOCAL)
 STEP_QOS = QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE)
 RESULT_NAMES = ('SUCCESS', 'FAILURE', 'UNKNOWN', 'CANCELED', 'SAFE_ABORT', 'PROTECTIVE_STOP', 'NOT_ATTEMPTED')

@@ -92,7 +92,7 @@ def test_actual_orchestrator_publishers_match_qos(ros):
     h = Harness(node)
     try:
         expected = {
-            '/task/status': (DurabilityPolicy.TRANSIENT_LOCAL, 1),
+            '/task/status': (DurabilityPolicy.TRANSIENT_LOCAL, 10),
             '/task/step_record': (DurabilityPolicy.VOLATILE, 100),
         }
         for topic, (durability, depth) in expected.items():
