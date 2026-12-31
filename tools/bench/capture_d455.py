@@ -7,8 +7,11 @@ realsense-ros 노드가 같은 카메라를 열고 있으면 실패한다(장치
   python3 tools/bench/capture_d455.py <출력 폴더> belt-fit-1
   python3 tools/bench/capture_d455.py <출력 폴더> track --burst 8 --interval-s 0.5
       벨트를 돌리며 track-00.png … track-07.png(벨트 진행 방향 측정용)
+  python3 tools/bench/capture_d455.py <출력 폴더> belt-ref --depth
+      컬러에 정렬한 depth도 belt-ref-depth.png로 저장(tools/bench/depth_plane_check.py 입력)
 
 저장: <폴더>/<이름>.png, <폴더>/capture-log.csv(시각·노출·장치 정보 한 줄씩)
+--depth를 주면 <폴더>/<이름>-depth.png(16비트, 컬러와 같은 크기, 0 = 무효). 1단위 길이는 실행 때 출력한다(D455 기본 1 mm).
 pyrealsense2가 없으면(시스템 pip 제한):
   python3 -m pip install --target ~/.local/share/pyrs pyrealsense2==2.58.4.10922
   PYTHONPATH=~/.local/share/pyrs python3 tools/bench/capture_d455.py ...
@@ -32,6 +35,8 @@ def main(argv=None) -> int:
     ap.add_argument('--warmup', type=int, default=45, help='자동 노출 안정화용으로 버리는 프레임 수')
     ap.add_argument('--exposure', type=float,
                     help='수동 노출(RealSense exposure 옵션 원시값, 단위는 펌웨어 문서 확인). 주지 않으면 자동 노출')
+    ap.add_argument('--depth', action='store_true',
+                    help='depth 848x480도 열어 컬러에 정렬한 depth를 <이름>-depth.png로 함께 저장')
     a = ap.parse_args(argv)
     try:
         import cv2
@@ -45,8 +50,15 @@ def main(argv=None) -> int:
     pipe = rs.pipeline()
     cfg = rs.config()
     cfg.enable_stream(rs.stream.color, 1280, 800, rs.format.bgr8, 30)
+    align = None
+    if a.depth:
+        # 848x480: 작업면(약 0.5 m)이 1280x720의 최소 측정 거리(약 52 cm)에 걸리기 때문(camera.launch.py 참고)
+        cfg.enable_stream(rs.stream.depth, 848, 480, rs.format.z16, 30)
+        align = rs.align(rs.stream.color)
     prof = pipe.start(cfg)
     dev = prof.get_device()
+    if a.depth:
+        print(f'depth 1단위 = {dev.first_depth_sensor().get_depth_scale()} m', file=sys.stderr)
     sensor = dev.first_color_sensor()
     if a.exposure is not None:
         sensor.set_option(rs.option.enable_auto_exposure, 0)
@@ -64,13 +76,24 @@ def main(argv=None) -> int:
             for k in range(a.burst):
                 if k:
                     time.sleep(a.interval_s)
-                col = pipe.wait_for_frames().get_color_frame()
+                frames = pipe.wait_for_frames()
+                if align is not None:
+                    frames = align.process(frames)
+                col = frames.get_color_frame()
                 # 펌웨어 보고 내부 파라미터는 스트림 시작마다 바뀔 수 있어 장마다 남긴다
                 intr = col.profile.as_video_stream_profile().get_intrinsics()
                 img = np.asanyarray(col.get_data()).copy()
                 name = a.name if a.burst == 1 else f'{a.name}-{k:02d}'
                 path = os.path.join(a.out_dir, f'{name}.png')
                 cv2.imwrite(path, img)
+                if align is not None:
+                    dep = frames.get_depth_frame()
+                    if dep:
+                        depth_path = os.path.join(a.out_dir, f'{name}-depth.png')
+                        cv2.imwrite(depth_path, np.asanyarray(dep.get_data()).copy())
+                        print(depth_path)
+                    else:
+                        print(f'{name}: depth 프레임 없음', file=sys.stderr)
                 w.writerow([f'{name}.png', _dt.datetime.now().isoformat(timespec='milliseconds'),
                             f'{col.get_timestamp():.3f}', sensor.get_option(rs.option.enable_auto_exposure),
                             sensor.get_option(rs.option.exposure), sensor.get_option(rs.option.gain),
