@@ -1,0 +1,57 @@
+# ROS 2 파이프라인의 현장 값(2026-11-14 배치). real.launch.py가 tracker·planner·robot_controller에 덮는다.
+# 고정 해제점 방식(MODE_INTERCEPT)용이며 수치는 tools/robot/moving_drop.py로 30/30을 낸 값과 같다.
+# 장비를 옮기면 보정(config/calib)과 함께 다시 정한다.
+tracker_node:
+  ros__parameters:
+    # robot_base ← conveyor_frame. 벨트 진행 방향이 robot_base +x와 나란하고 벨트 선은 y 0.09 m, 벨트면 z 0.061 m(잠정)
+    T_base_conveyor: [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.09,  0.0, 0.0, 1.0, 0.061,  0.0, 0.0, 0.0, 1.0]
+    region.x_obs_min_m: 0.35
+    region.x_obs_max_m: 0.80
+    select.x_reach_start_m: 0.62      # 이보다 상류의 뚜껑만 고른다(뒤는 들어갈 시간이 모자란다)
+
+intercept_planner_node:
+  ros__parameters:
+    T_base_conveyor: [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.09,  0.0, 0.0, 1.0, 0.061,  0.0, 0.0, 0.0, 1.0]
+    target.tool_quat_xyzw: [0.0, 1.0, 0.0, 0.0]     # 그리퍼가 아래를 본다
+
+robot_controller_node:
+  ros__parameters:
+    tool_quat_xyzw: [0.0, 1.0, 0.0, 0.0]
+    standby_pose: [0.67, 0.16, 0.2844, 0.0, 1.0, 0.0, 0.0]     # 벨트 옆 대기
+    safe_pose: [0.373, 0.0, 0.405, 0.0, 1.0, 0.0, 0.0]         # park
+    pose_tolerance_m: 0.002
+    approach_height_m: 0.05
+    safe_z_m: 0.27                    # 이 위면 벨트·매트 위 물체에 닿지 않는다
+    height_tolerance_m: 0.002
+    travel_z_m: 0.2844
+    travel_tolerance_m: 0.01          # 이동 높이에서 몇 mm 덜 가는 자세가 있다
+    grasp_offset_m: 0.1620            # 공깃돌 윗면 → 플랜지
+    place_back_at_pick: true          # 놓지 못하면 집었던 자리에 돌려놓는다
+    place_back_raise_m: 0.007
+    move_v_mps: 0.10
+    move_a_mps2: 0.30
+    # 그리퍼. 폭 표는 잠정이다: 2026-11-14 녹화의 파지 위치(661 pulse = 공깃돌 17.5 mm)와 여는 속도(150 pulse/s = 14 mm/s)로 냈다
+    gripper.table_pulse: [450, 600, 661, 750]
+    gripper.table_width_m: [0.0372, 0.0232, 0.0175, 0.0092]
+    gripper.current_ma: 150
+    gripper.position_tolerance_pulse: 10
+    gripper.check_firmware_version: false     # 현장 기록이 없다. 모델·모드·오류는 그대로 확인한다
+    close_pulse: 750
+    pick_open_width_m: 0.0232         # 600 pulse
+    dynamic.open_width_m: 0.0232      # 매트에 돌려놓을 때 여는 폭
+    open_width_tolerance_m: 0.0015
+    grip_min_width_m: 0.015
+    grip_max_width_m: 0.020
+    grip_min_current_ma: 80.0
+    doosan.namespace: dsr01
+    doosan.v_vertical_mps: 0.05
+    doosan.a_vertical_mps2: 0.15
+    doosan.workspace_min_m: [0.30, -0.25, 0.10]
+    doosan.workspace_max_m: [0.75, 0.25, 0.42]
+    doosan.j3_min_rad: 0.1745
+    intercept.side_xyz_m: [0.67, 0.16, 0.2844]     # 놓은 뒤 비켜서야 카메라가 뚜껑을 본다
+    intercept.open_tolerance_m: 0.015              # 450 pulse 목표지만 22 mm만 벌어져도 돌은 떨어진 뒤다
+    # robot_backend:=fake(팔 없이 카메라만 실제)일 때의 시작 TCP
+    fake_tcp_x_m: 0.67
+    fake_tcp_y_m: 0.16
+    fake_tcp_z_m: 0.2844

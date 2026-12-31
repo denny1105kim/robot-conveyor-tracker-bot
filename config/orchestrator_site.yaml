@@ -1,0 +1,27 @@
+# orchestrator.yaml 위에 덮는 현장 값. real.launch.py가 config_overlay로 넘긴다.
+judge:
+  detect_stone:
+    confidence_min_ratio: 0.7
+    window_std_max_m: 0.001
+    clearance_min_m: 0.005
+  pick_stone:
+    width_tol_m: 0.002
+    grip_current_min_ma: 80
+    detection_age_max_s: 2.0
+  release:
+    delta_open_m: 0.019               # 목표 폭 37 mm = 450 pulse. 넓게 열어 돌이 떨어지는 틈을 빨리 지난다
+    open_tol_m: 0.017
+  retreat:
+    safe_z_m: 0.27
+  precheck:
+    gripper_response_max_s: 3.0       # 상주 루프는 상태를 약 0.6 s마다 올린다
+step_timeout:
+  pick_stone_s: 45.0
+  move_standby_s: 15.0
+abort:
+  abort_path_l2_s: 20.0
+  abort_path_l3_s: 45.0
+watchdog:
+  gripper_response_max_s: 3.0
+node:
+  stone_region_m: [0.30, 0.75, -0.25, 0.02]     # y 0.02 m 위는 매트와 벨트 사이 LED 오검출

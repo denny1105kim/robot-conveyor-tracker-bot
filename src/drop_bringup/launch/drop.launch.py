@@ -2,8 +2,10 @@
 
 대역은 기동할 때 같은 역할의 서버가 이미 있으면 스스로 종료하고, 이 launch는 그때 전체를 내린다.
 vision·tracking·planner·robot은 실제 노드 또는 대역을 선택한다.
-실제 tracker·planner·robot_controller는 launch가 configure → activate까지 자동으로 전이한다.
-use_mock_robot:=false면 실제 robot_controller_node를 robot_backend(기본 disabled = 실기 연결 없음, 시험은 fake)로 띄운다.
+실제 vision·tracker·planner·robot_controller는 launch가 configure → activate까지 자동으로 전이한다.
+use_mock_robot:=false면 실제 robot_controller_node를 robot_backend(기본 disabled = 실기 연결 없음, 시험은 fake,
+실제 로봇은 doosan)로 띄운다. 실제 로봇에는 현장 값까지 묶어 주는 real.launch.py를 쓴다.
+site_params_file은 실제 tracker·planner·robot_controller에, orchestrator_overlay는 orchestrator.yaml에 마지막으로 덮는다.
 backend:=fake이면 config/robot_fake.yaml(시뮬레이션 가정값) 위에, 검출·track이 mock 세계에서 오면 시나리오 기하
 (대기 자세·매트 반납 위치·시작 TCP)를 얹고, 마지막에 robot_params_file을 덮는다(값이 null인 키는 미설정).
 실제 controller와 mock vision을 함께 띄우면 mock 세계의 VerifyDrop은 대본 대신 UNKNOWN을 낸다(verify_scripted:=false):
@@ -18,7 +20,8 @@ import time
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, EmitEvent, LogInfo, OpaqueFunction, RegisterEventHandler
+from launch.actions import (DeclareLaunchArgument, EmitEvent, LogInfo, OpaqueFunction, RegisterEventHandler,
+                            SetEnvironmentVariable, TimerAction)
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
@@ -33,6 +36,7 @@ CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
 SYSTEM_YAML = os.path.join(CONFIG_DIR, 'system.yaml')
 ROBOT_FAKE_YAML = os.path.join(CONFIG_DIR, 'robot_fake.yaml')
 ROBOT_NODE = 'robot_controller_node'
+ACTIVATE_FALLBACK_S = 15.0       # Doosan configure(그리퍼 루프 기동 최대 약 12 s)보다 길게
 
 
 def _repo_path(value):
@@ -144,13 +148,14 @@ def _robot_geometry(scenario, safe_z_m):
             'fake_tcp_x_m': standby[0], 'fake_tcp_y_m': standby[1], 'fake_tcp_z_m': standby[2]}
 
 
-def _robot_params(backend, scenario, mock_world, sim_time, params_file=''):
+def _robot_params(backend, scenario, mock_world, sim_time, params_file='', site_file=''):
     """실제 robot_controller_node 파라미터 하나의 dict. backend는 launch 인자만 정한다(파일로 바꾸지 않는다).
 
     기하는 덮어쓴 뒤의 안전 높이로 만들고, 파일이 기하 키를 직접 주면 그 값이 이긴다.
     """
     params = {}
-    user = _ros_params(_repo_path(params_file)) if params_file else {}
+    user = _ros_params(_repo_path(site_file)) if site_file else {}
+    user.update(_ros_params(_repo_path(params_file)) if params_file else {})
     if backend == 'fake':
         params.update(_ros_params(ROBOT_FAKE_YAML))
         if mock_world:
@@ -167,13 +172,19 @@ def _autostart(node):
 
     configuring → inactive 전이에만, 한 번만 반응한다. 사람이 나중에 deactivate해서 inactive가 되어도
     다시 켜지 않는다(PRECHECK의 비활성 거부가 실제 노드에서도 성립해야 한다).
+    기동 직후에는 전이 알림(transition_event)이 launch에 닿지 않을 수 있다. 그러면 노드가 inactive로 남으므로
+    ACTIVATE_FALLBACK_S 뒤까지 알림이 없으면 activate를 한 번 보낸다.
     """
+    seen = []
     def change(transition):
         return EmitEvent(event=ChangeState(lifecycle_node_matcher=matches_action(node), transition_id=transition))
     return [RegisterEventHandler(OnStateTransition(target_lifecycle_node=node, start_state='configuring',
                                                    goal_state='inactive', handle_once=True,
-                                                   entities=[change(Transition.TRANSITION_ACTIVATE)])),
-            node, change(Transition.TRANSITION_CONFIGURE)]
+                                                   entities=[OpaqueFunction(function=lambda _c: seen.append(1)),
+                                                             change(Transition.TRANSITION_ACTIVATE)])),
+            node, change(Transition.TRANSITION_CONFIGURE),
+            TimerAction(period=ACTIVATE_FALLBACK_S, actions=[OpaqueFunction(
+                function=lambda _c: [] if seen else [change(Transition.TRANSITION_ACTIVATE)])])]
 
 
 def _nodes(context):
@@ -198,6 +209,10 @@ def _nodes(context):
     # 둘 다 실제면 보정값·관측 구간은 각 패키지 config, 도달 구간은 system.yaml layout이다.
     mock_world = mock['vision'] or mock['tracking']
     tracker_geo, planner_geo, orch_geo = _geometry_params(scenario, mock_world)
+    site_file = LaunchConfiguration('site_params_file').perform(context)
+    if site_file:
+        tracker_geo.update(_ros_params(_repo_path(site_file), 'tracker_node'))
+        planner_geo.update(_ros_params(_repo_path(site_file), 'intercept_planner_node'))
     out = []
     world_roles = [r for r in ('vision', 'tracking') if mock[r]]
     if world_roles:
@@ -211,13 +226,16 @@ def _nodes(context):
                         name='mock_robot_controller_node', output='screen', parameters=[common]))
     for r in ROLES:
         if r == 'vision' and not mock[r]:
+            if not _flag(context, 'launch_vision'):
+                continue                       # 검출은 다른 곳(시험 세계, 따로 띄운 노드)이 낸다
             # 기본 vision.yaml 위에 현장 파라미터 파일(보정·평면 경로, 실측 높이)을 덮어쓴다
             params = [os.path.join(get_package_share_directory('vision'), 'config', 'vision.yaml')]
             site = LaunchConfiguration('vision_params_file').perform(context)
             if site:
                 params.append(_repo_path(site))
-            out.append(Node(package='vision', executable='vision_node', name='vision_node',
-                            output='screen', parameters=[*params, {'use_sim_time': sim_time}]))
+            out.extend(_autostart(LifecycleNode(package='vision', executable='vision_node', name='vision_node',
+                                                namespace='', output='screen',
+                                                parameters=[*params, {'use_sim_time': sim_time}])))
         elif r == 'tracking' and not mock[r]:
             out.extend(_autostart(LifecycleNode(package='tracking', executable='tracker_node', name='tracker_node',
                                                 namespace='', output='screen',
@@ -228,7 +246,7 @@ def _nodes(context):
                                                 parameters=[{'use_sim_time': sim_time, **planner_geo}])))
         elif r == 'robot' and not mock[r]:
             params = _robot_params(LaunchConfiguration('robot_backend').perform(context), scenario, mock_world,
-                                   sim_time, LaunchConfiguration('robot_params_file').perform(context))
+                                   sim_time, LaunchConfiguration('robot_params_file').perform(context), site_file)
             out.extend(_autostart(LifecycleNode(package='robot_control', executable=ROBOT_NODE, name=ROBOT_NODE,
                                                 namespace='', output='screen', parameters=[params])))
     if _flag(context, 'launch_orchestrator'):
@@ -239,9 +257,10 @@ def _nodes(context):
             rec_params['records_dir'] = records_dir
         if date_val:
             rec_params['date'] = date_val
+        overlay = _repo_path(LaunchConfiguration('orchestrator_overlay').perform(context))
         out.extend([
             Node(package='orchestrator', executable='orchestrator_node', name='orchestrator_node',
-                 output='screen', parameters=[{'use_sim_time': sim_time, **orch_geo}]),
+                 output='screen', parameters=[{'use_sim_time': sim_time, 'config_overlay': overlay, **orch_geo}]),
             Node(package='orchestrator', executable='safety_supervisor_node', name='safety_supervisor_node',
                  output='screen', parameters=[{'use_sim_time': sim_time}]),
             Node(package='orchestrator', executable='record_logger_node', name='record_logger_node',
@@ -255,7 +274,11 @@ def generate_launch_description():
                                   description=(f'true면 {r} 대역을 띄운다' if r != 'planner' else
                                                'true면 mock_world_node의 임시 plan(publish_plan), false면 실제 planner'))
             for r in ROLES]
-    return LaunchDescription(args + [
+    # 동기 발행이면 같은 도메인에 노드가 들어오고 나갈 때(ros2 topic echo, drop_task.py) publish()가 0.4 s까지 막혀
+    # heartbeat가 끊기고 감시 노드가 로봇을 세운다. 비동기 발행은 0.2 s 이내였다(가상 드라이버, 14회 접속씩 비교)
+    publish_mode = SetEnvironmentVariable('RMW_FASTRTPS_PUBLICATION_MODE',
+                                          os.environ.get('RMW_FASTRTPS_PUBLICATION_MODE', 'ASYNCHRONOUS'))
+    return LaunchDescription([publish_mode] + args + [
         DeclareLaunchArgument('scenario', default_value='nominal_20mms', description='drop_mocks 시나리오'),
         DeclareLaunchArgument('seed', default_value='-1', description='-1이면 시나리오 파일의 seed'),
         DeclareLaunchArgument('use_sim_time', default_value='false', choices=['true', 'false']),
@@ -269,8 +292,15 @@ def generate_launch_description():
         DeclareLaunchArgument('drop_role', default_value=''),
         DeclareLaunchArgument('drop_at_s', default_value='-1.0'),
         DeclareLaunchArgument('publish_plan', default_value='true', choices=['true', 'false']),
-        DeclareLaunchArgument('robot_backend', default_value='disabled', choices=['disabled', 'fake'],
-                              description='실제 robot_controller_node backend. disabled는 실기 연결 없음, fake는 시뮬레이션'),
+        DeclareLaunchArgument('robot_backend', default_value='disabled', choices=['disabled', 'fake', 'doosan'],
+                              description='실제 robot_controller_node backend. disabled는 실기 연결 없음, fake는 시뮬레이션, '
+                                          'doosan은 실제 로봇(드라이버가 떠 있어야 한다)'),
+        DeclareLaunchArgument('launch_vision', default_value='true', choices=['true', 'false'],
+                              description='false면 vision_node를 띄우지 않는다(따로 띄웠을 때)'),
+        DeclareLaunchArgument('site_params_file', default_value='',
+                              description='tracker·planner·robot_controller에 덮을 현장 파라미터 파일. 저장소 루트 기준'),
+        DeclareLaunchArgument('orchestrator_overlay', default_value='',
+                              description='orchestrator.yaml에 덮을 현장 값. 저장소 루트 기준'),
         DeclareLaunchArgument('robot_params_file', default_value='',
                               description='실제 robot_controller_node에 마지막으로 덮을 파라미터 파일(null 값 = 미설정). '
                                           '상대 경로는 저장소 루트 기준'),
