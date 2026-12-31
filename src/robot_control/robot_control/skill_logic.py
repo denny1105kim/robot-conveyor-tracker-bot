@@ -265,6 +265,12 @@ class StaticSkillExecutor:
                 return SkillResult(Result.CANCELED, 'CANCELED')
             if _deadline_passed(deadline_s, self._now()):
                 return SkillResult(Result.TIMEOUT, 'DEADLINE')
+            if self.cfg.travel_z_m is not None and named_pose:
+                # 파지 실패 뒤처럼 낮은 곳에서 출발할 수 있다. 매트·벨트 위를 비스듬히 지나지 않게 먼저 올라간다
+                lifted = self._lift_to_travel(np.asarray(self.cfg.tool_quat_xyzw, dtype=float), cancel_requested,
+                                              deadline_s)
+                if lifted is not None:
+                    return lifted
             out = self.backend.move_line(pos, quat / np.linalg.norm(quat))
             metrics = {'pose_error_m': float(out.pose_error_m)}
             if not out.completed:

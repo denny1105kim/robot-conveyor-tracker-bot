@@ -345,3 +345,11 @@ def test_place_back_returns_the_stone_to_where_it_was_picked():
     res = ex.safe_retreat(False, True)
     assert (res.result, res.released) == (Result.OK, True)
     assert ('move', (0.62, -0.05, 0.1514), (0.0, 1.0, 0.0, 0.0)) in b.log
+
+
+def test_named_pose_moves_rise_before_going_sideways():
+    down = (0.0, 1.0, 0.0, 0.0)
+    b = SiteBackend(pos=(0.62, -0.05, 0.1444))                    # 파지에 실패해 매트 바로 위에 있다
+    cfg_ = site_cfg(named_poses={'safe': ((0.373, 0.0, 0.405), down)})
+    assert StaticSkillExecutor(b, cfg_, _Clock()).move_to_pose(None, None, named_pose='safe').result == Result.OK
+    assert [e[1] for e in b.log] == [(0.62, -0.05, 0.2844), (0.373, 0.0, 0.405)]
