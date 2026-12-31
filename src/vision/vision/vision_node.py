@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +19,7 @@ import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from drop_interfaces.msg import Heartbeat, ObjectDetection, ObjectDetectionArray
-from drop_interfaces.srv import DetectObjects
+from drop_interfaces.srv import DetectObjects, VerifyDrop
 from geometry_msgs.msg import Point
 from lifecycle_msgs.msg import State
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
@@ -39,6 +40,11 @@ from .localizer import HeightParams
 from .node_shutdown import ShutdownGuard
 from .pipeline import CROP_MARGIN_PX, DepthView, SceneConfig, process_frame
 from .stable_window import DetectionWindow, WindowParams
+from .verifier import PASSAGE_VERDICTS, judge_passage
+
+CAP_HISTORY = 3000          # 투입 판정용 뚜껑 표시. 30 Hz에서 100 s
+VERIFY_WINDOW_S = 6.0       # 해제 뒤 이 시간까지 센다. 한 바퀴(11 s 이상)를 넘기면 같은 뚜껑이 다시 온다
+VERIFY_ENOUGH_FRAMES = 20   # 이만큼 보였으면 창이 끝나기 전에 답한다
 
 
 def qos(depth):
@@ -80,6 +86,7 @@ class VisionNode(LifecycleNode):
         self.state_id = State.PRIMARY_STATE_UNCONFIGURED
         self._condition = threading.Condition()
         self._pending = None
+        self._cap_flags = deque(maxlen=CAP_HISTORY)      # (stamp, x, stone_inside, stone_inside_valid)
         self._last_frame = None
         self._processing_error = ''
         self._window = DetectionWindow(self.value('window_horizon_s'))
@@ -101,7 +108,7 @@ class VisionNode(LifecycleNode):
         self._depth_status = ''
         self._steady = Clock(clock_type=ClockType.STEADY_TIME)
         self._receive_group = MutuallyExclusiveCallbackGroup()
-        self._process_group = MutuallyExclusiveCallbackGroup()
+        self._verify_group = MutuallyExclusiveCallbackGroup()
         self._service_group = MutuallyExclusiveCallbackGroup()
         self._heartbeat_group = MutuallyExclusiveCallbackGroup()
         self._depth_group = MutuallyExclusiveCallbackGroup()
@@ -118,8 +125,37 @@ class VisionNode(LifecycleNode):
                 event_callbacks=SubscriptionEventCallbacks(use_default_callbacks=False))
         self.create_service(DetectObjects, 'vision/detect_objects', self._detect,
                             callback_group=self._service_group)
-        self.create_timer(.005, self._process, callback_group=self._process_group, clock=self._steady)
+        self.create_service(VerifyDrop, 'vision/verify_drop', self._verify, callback_group=self._verify_group)
         self.create_timer(.1, self._heartbeat, callback_group=self._heartbeat_group, clock=self._steady)
+        # 영상 처리는 전용 스레드가 새 프레임을 기다렸다가 한다. 짧은 주기 타이머로 확인하면 executor가 쉬지 못한다
+        self._closing = False
+        self._worker = threading.Thread(target=self._work, name='vision_process', daemon=True)
+        self._worker.start()
+
+    def _work(self):
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._closing or self._pending is not None, timeout=.5)
+                if self._closing:
+                    return
+                waiting = self._pending
+            if waiting is None:
+                continue
+            try:
+                self._process()
+            except Exception:
+                if not self.context.ok():             # 종료 중: 발행할 context가 닫혔다
+                    return
+                raise
+            if self._pending is waiting:              # 짝이 될 depth를 기다리는 중
+                time.sleep(.002)
+
+    def destroy_node(self):
+        with self._condition:
+            self._closing = True
+            self._condition.notify_all()
+        self._worker.join(timeout=2.)
+        return super().destroy_node()
 
     def value(self, key):
         return self.get_parameter(key).value
@@ -183,6 +219,7 @@ class VisionNode(LifecycleNode):
         with self._condition:
             self._generation += 1
             self._window.clear()
+            self._cap_flags.clear()
             self._pending = None
             self._depth_buffer.clear()
             self._last_depth = None
@@ -223,6 +260,7 @@ class VisionNode(LifecycleNode):
                 if self._pending is None:
                     self._pending_at = self._last_frame   # depth 대기는 처리 못 한 첫 프레임부터 센다
                 self._pending = msg
+                self._condition.notify_all()
 
     def _receive_depth(self, msg):
         with self._condition:
@@ -286,6 +324,10 @@ class VisionNode(LifecycleNode):
             self._depth_status = depth_status
             self._image_seq += 1
             self._window.add(stamp_s(msg.header.stamp), dets)
+            self._cap_flags.extend(
+                (stamp_s(msg.header.stamp), d.position[0], bool(d.stone_inside), bool(d.stone_inside_valid))
+                for d in dets if d.blob.object_class == ObjectDetection.CLASS_CAP
+                and d.blob.region == REGION_BELT and d.position_valid)
             self._det_pub.publish(ObjectDetectionArray(
                 header=Header(stamp=msg.header.stamp, frame_id='robot_base'), image_seq=self._image_seq,
                 calibration_id=self._geometry.calibration_id if self._geometry else '',
@@ -323,6 +365,32 @@ class VisionNode(LifecycleNode):
                     return res
                 self._condition.wait(timeout=min(.1, max(0., deadline - now)) if deadline > 0 else .1)
 
+    def _verify(self, req, res):
+        """해제 뒤 그리퍼 아래를 벗어난 뚜껑에 공깃돌이 있는지 센다. release_time이 없으면 요청을 받은 때부터 센다."""
+        deadline, release = stamp_s(req.deadline), stamp_s(req.release_time)
+        with self._condition:
+            release = release or self.get_clock().now().nanoseconds * 1e-9
+            x_min = req.x_min if req.x_min != 0. else -np.inf
+            while True:
+                now = self.get_clock().now().nanoseconds * 1e-9
+                if not self.active or not self.context.ok():
+                    res.result, res.reason_code = res.PRECONDITION, 'NODE_INACTIVE'
+                    return res
+                if deadline > 0 and now >= deadline:
+                    res.result, res.reason_code = res.TIMEOUT, 'DEADLINE'
+                    return res
+                verdict = judge_passage(self._cap_flags, release, x_min, window_s=VERIFY_WINDOW_S)
+                seen = verdict['si_true'] + verdict['si_false']
+                end = release + VERIFY_WINDOW_S
+                if deadline > 0:
+                    end = min(end, deadline - .2)
+                if now >= end or (verdict['result'] != 'UNKNOWN' and seen >= VERIFY_ENOUGH_FRAMES):
+                    res.result, res.verdict = res.OK, PASSAGE_VERDICTS[verdict['result']]
+                    res.reason_code = f"{verdict['result']} {verdict['si_true']}/{seen}"
+                    res.stone_inside = verdict['result'] == 'SUCCESS'
+                    return res
+                self._condition.wait(timeout=.1)
+
     def _heartbeat(self):
         with self._condition:
             self._heartbeat_seq += 1
@@ -341,7 +409,7 @@ def main(args=None):
     guard = ShutdownGuard()            # rclpy.init 전
     rclpy.init(args=args)
     node = VisionNode()
-    executor = MultiThreadedExecutor(num_threads=4)
+    executor = MultiThreadedExecutor(num_threads=6)
     executor.add_node(node)
     try:
         executor.spin()

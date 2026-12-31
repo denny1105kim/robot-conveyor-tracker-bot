@@ -1,4 +1,8 @@
-"""투입 자동 확인. 결과는 SUCCESS 또는 UNKNOWN이며 FAILURE를 내지 않는다.
+"""투입 자동 확인.
+
+- `verify`: track으로 이어진 뚜껑에서 stone_inside가 유지되는지 본다. SUCCESS 또는 UNKNOWN만 낸다.
+- `judge_passage`: 해제 뒤 그리퍼 아래를 벗어난 뚜껑의 표시를 센다(현장 30/30을 판정한 기준). vision_node의
+  VerifyDrop과 tools/robot/moving_drop.py가 같이 쓴다.
 
 ROS와 무관한 순수 모듈. 입력은 후퇴 완료 뒤 프레임별 병뚜껑 관측(track id로 연결된 검출)이고,
 선택한 뚜껑에서 `stone_inside`가 `hold_time_s` 동안 끊기지 않으면 SUCCESS다. 실패 원인(튕겨 나감,
@@ -10,7 +14,8 @@ import math
 from dataclasses import dataclass
 from typing import Sequence
 
-SUCCESS, FAILURE, UNKNOWN = 0, 1, 2      # VerifyDrop.Response 상수와 같은 값. FAILURE는 내지 않는다
+SUCCESS, FAILURE, UNKNOWN = 0, 1, 2      # VerifyDrop.Response 상수와 같은 값
+PASSAGE_VERDICTS = {'SUCCESS': SUCCESS, 'MISS': FAILURE, 'UNKNOWN': UNKNOWN}
 
 
 @dataclass(frozen=True)
@@ -74,3 +79,22 @@ def verify(frames: Sequence[FrameObs], cap_track_id: int, p: VerifyParams) -> Ve
         my = sum(o[1] for o in offsets) / len(offsets)
         return Verdict(SUCCESS, '', last_inside, math.hypot(mx, my), True, hold)
     return Verdict(SUCCESS, '', last_inside, 0.0, False, hold)
+
+
+def judge_passage(flags, t_fire: float, x_min: float, min_frames: int = 5, window_s: float = 6.0) -> dict:
+    """트리거 뒤 뚜껑이 그리퍼 아래를 벗어난 구간(x > x_min)의 stone_inside 표시로 판정한다.
+
+    flags: (stamp, x, stone_inside, stone_inside_valid). drop_analyze.py와 같은 기준:
+    SUCCESS = 참 5개 이상이고 판정 가능한 프레임의 60% 이상, MISS = 거짓 5개 이상이고 참 2개 미만, 그 밖 UNKNOWN.
+    트리거 뒤 window_s까지만 센다: 다음 바퀴에는 같은 뚜껑이 빈 채로 다시 지나간다(한 바퀴는 11 s 이상).
+    """
+    seen = [(si, sv) for t, x, si, sv in flags if t_fire < t <= t_fire + window_s and x > x_min]
+    si_true = sum(1 for si, sv in seen if sv and si)
+    si_false = sum(1 for si, sv in seen if sv and not si)
+    if si_true >= min_frames and si_true >= 0.6 * (si_true + si_false):
+        result = 'SUCCESS'
+    elif si_false >= min_frames and si_true < 2:
+        result = 'MISS'
+    else:
+        result = 'UNKNOWN'
+    return {'result': result, 'si_true': si_true, 'si_false': si_false}

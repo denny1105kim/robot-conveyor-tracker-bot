@@ -398,3 +398,49 @@ def test_depth_missing_or_misaligned_falls_back_to_color(depth_rig):
     wait_for(lambda: len(ds) > old, STALL_S)
     assert len(ds[-1].detections) == 2
     assert all(d.position_valid and not d.height_valid for d in ds[-1].detections)
+
+
+# ------------------------------------------------------------------ 투입 판정 서비스
+def verify(rig, inside, *, after_s=0., x_min=.69, frames=30, timeout_s=9.):
+    """해제 뒤 x 0.70 m부터 지나가는 뚜껑의 표시를 넣고 VerifyDrop을 부른다. (응답, 걸린 시간)."""
+    from drop_interfaces.srv import VerifyDrop
+    node, client_node, *_ = rig
+    client = client_node.create_client(VerifyDrop, 'vision/verify_drop')
+    assert client.wait_for_service(timeout_sec=4.)
+    now = client_node.get_clock().now()
+    release = now - Duration(seconds=2)
+    t = release.nanoseconds * 1e-9
+    with node._condition:
+        node._cap_flags.extend((t + after_s + .1 + k / 30., .70 + .002 * k, inside, True) for k in range(frames))
+    t0 = time.monotonic()
+    fut = client.call_async(VerifyDrop.Request(deadline=(now + Duration(seconds=timeout_s)).to_msg(),
+                                               release_time=release.to_msg(), x_min=x_min))
+    wait_for(fut.done, timeout_s + 2.)
+    return fut.result(), time.monotonic() - t0
+
+
+@pytest.mark.parametrize('inside, verdict', [(True, 0), (False, 1)])
+def test_verify_drop_answers_as_soon_as_the_cap_is_seen(rig, inside, verdict):
+    node = rig[0]
+    node.trigger_configure()
+    node.trigger_activate()
+    res, took = verify(rig, inside)
+    assert (res.result, res.verdict, res.stone_inside) == (res.OK, verdict, inside)
+    assert took < 1.
+
+
+def test_verify_drop_is_unknown_when_the_cap_never_leaves_the_gripper(rig):
+    node = rig[0]
+    node.trigger_configure()
+    node.trigger_activate()
+    res, took = verify(rig, True, x_min=.90)
+    assert (res.result, res.verdict) == (res.OK, res.UNKNOWN)
+    assert 3. < took < 5.                                  # 해제 뒤 6 s 창이 끝날 때까지 본다
+
+
+def test_verify_drop_ignores_the_next_lap(rig):
+    node = rig[0]
+    node.trigger_configure()
+    node.trigger_activate()
+    res, _ = verify(rig, False, after_s=6.5)
+    assert res.verdict == res.UNKNOWN
