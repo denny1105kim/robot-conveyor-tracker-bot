@@ -284,3 +284,38 @@ def test_start_clears_a_leftover_init_status_before_starting_the_loop():
     transport = ResidentLoopTransport(io, clock, clock.advance, regs)
     assert transport.start_resident_loop() is True
     assert io.calls.index(('set', regs.init, 0)) < io.calls.index(('drl_start',))
+
+
+# ------------------------------------------------------------------ 이미 도는 루프에 붙기
+class RunningLoop(FakeResidentController):
+    """DRL 상태를 알려 주는 RegisterIO(`DsrRegisterIO`와 같은 모양)."""
+
+    def drl_state(self):
+        self._advance()
+        return 0 if self.running else 3
+
+
+def test_attaches_to_a_running_loop_instead_of_starting_another():
+    clock = FakeClock()
+    ctl = RunningLoop(clock)
+    assert ResidentLoopTransport(ctl, clock, clock.advance).start_resident_loop()
+    assert ResidentLoopTransport(ctl, clock, clock.advance).start_resident_loop()
+    assert ctl.drl_starts == 1
+
+
+def test_restores_a_lost_init_flag_of_a_live_loop():
+    clock = FakeClock()
+    ctl = RunningLoop(clock)
+    t = ResidentLoopTransport(ctl, clock, clock.advance)
+    t.start_resident_loop()
+    ctl.reg[ctl.regs.init] = 0
+    assert t.start_resident_loop() and ctl.drl_starts == 1 and ctl.reg[ctl.regs.init] == 1
+
+
+def test_another_drl_program_is_never_replaced():
+    clock = FakeClock()
+    ctl = RunningLoop(clock)
+    ctl.drl_state = lambda: 0                                # 우리 루프가 아닌 DRL이 돈다
+    with pytest.raises(GripperFault, match='DRL_BUSY'):
+        ResidentLoopTransport(ctl, clock, clock.advance).start_resident_loop()
+    assert ctl.drl_starts == 0

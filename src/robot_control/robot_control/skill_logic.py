@@ -133,6 +133,14 @@ class StaticSkillCfg:
     # SafeRetreat place-back: 매트 반납 TCP 위치(robot_base) [m]와 개방 폭 [m]. None = 미설정
     place_back_xyz_m: tuple[float, float, float] | None = None
     open_width_m: float | None = None
+    # 실제 로봇 배치. 기본값이면 목표를 그대로 쓴다
+    tool_quat_xyzw: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)     # PickStone의 TCP 자세
+    grasp_offset_m: float = 0.0                 # 공깃돌 윗면 z → 파지 TCP z
+    travel_z_m: float | None = None             # 옆 이동 높이. 접근점을 이 높이로 올리고, 낮으면 먼저 올라간다
+    travel_tolerance_m: float | None = None     # 이동 높이에서 허용하는 도달 오차. None = 도달을 요구
+    pick_open_width_m: float | None = None      # 내려가기 전에 여는 폭. None = 열려 있다고 본다
+    place_back_at_pick: bool = False            # 반납 위치 = 마지막 파지 자리
+    place_back_raise_m: float = 0.0             # 그때 파지 높이보다 올리는 양
 
 
 class SingleCommandAuthority:
@@ -175,6 +183,7 @@ class StaticSkillExecutor:
         self.clock = clock
         self.active = bool(active)
         self.authority = SingleCommandAuthority()
+        self.last_pick_m: np.ndarray | None = None      # 마지막 파지 TCP 위치
 
     # ------------------------------------------------------------ 공통
     def _now(self) -> float:
@@ -287,7 +296,14 @@ class StaticSkillExecutor:
             if not (GRIP_CURRENT_LIMIT_MA[0] <= int(grip_current_limit_ma) <= GRIP_CURRENT_LIMIT_MA[1]):
                 return SkillResult(Result.PRECONDITION, 'CURRENT_OUT_OF_RANGE')
             target = _vec3(target_position, 'target_position')
+            target = target + np.array([0.0, 0.0, self.cfg.grasp_offset_m])
             approach = target + np.array([0.0, 0.0, float(approach_height_m)])
+            quat = np.asarray(self.cfg.tool_quat_xyzw, dtype=float)
+            if self.cfg.travel_z_m is not None:
+                approach[2] = max(approach[2], self.cfg.travel_z_m)
+                lifted = self._lift_to_travel(quat, cancel_requested, deadline_s)
+                if lifted is not None:
+                    return lifted
 
             for phase, pose in (('APPROACH', approach), ('DESCEND', target)):
                 self._emit(feedback, phase, {}, False)
@@ -295,11 +311,18 @@ class StaticSkillExecutor:
                     return SkillResult(Result.CANCELED, 'CANCELED')
                 if _deadline_passed(deadline_s, self._now()):
                     return SkillResult(Result.TIMEOUT, 'DEADLINE')
-                out = self.backend.move_line(pose, np.array([0.0, 0.0, 0.0, 1.0]))
+                if phase == 'DESCEND' and self.cfg.pick_open_width_m is not None:
+                    opened = self.backend.gripper_open(self.cfg.pick_open_width_m)
+                    if not opened.opened:
+                        return SkillResult(Result.FAILED, opened.reason_code or 'OPEN_FAILED')
+                out = self.backend.move_line(pose, quat)
+                if phase == 'APPROACH' and self._near_enough(out):
+                    continue                             # 이동 높이의 작은 오차는 하강이 맞춘다
                 if not out.completed or not math.isfinite(out.pose_error_m):
                     return (self._interrupted(cancel_requested, deadline_s, out) if not out.completed else None) \
                         or SkillResult(Result.FAILED, out.reason_code or 'MOVE_FAILED')
 
+            self.last_pick_m = target
             self._emit(feedback, 'GRIP', {}, False)
             grip = self.backend.gripper_close(int(grip_current_limit_ma))
             metrics = {
@@ -321,8 +344,8 @@ class StaticSkillExecutor:
                 return SkillResult(Result.CANCELED, 'CANCELED', metrics)
             if _deadline_passed(deadline_s, self._now()):
                 return SkillResult(Result.TIMEOUT, 'DEADLINE', metrics)
-            out = self.backend.move_line(approach, np.array([0.0, 0.0, 0.0, 1.0]))
-            if not out.completed or out.pose_error_m > self.cfg.pose_tolerance_m:
+            out = self.backend.move_line(approach, quat)
+            if not self._near_enough(out) and (not out.completed or out.pose_error_m > self.cfg.pose_tolerance_m):
                 interrupted = self._interrupted(cancel_requested, deadline_s, out) if not out.completed else None
                 if interrupted is not None:
                     return SkillResult(interrupted.result, interrupted.reason_code, metrics, holding=holding)
@@ -333,6 +356,26 @@ class StaticSkillExecutor:
             return SkillResult(Result.OK, '', metrics, holding=True)
         finally:
             self.authority.release('pick_stone')
+
+    def _near_enough(self, out: MoveOutcome) -> bool:
+        """이동 높이에서 몇 mm 덜 가고 멈췄다. 정지와 오차를 확인했을 때만 다음 동작으로 넘어간다."""
+        tol = self.cfg.travel_tolerance_m
+        return (tol is not None and (out.completed or out.reason_code == 'MOVE_NOT_REACHED')
+                and math.isfinite(out.pose_error_m) and out.pose_error_m <= tol)
+
+    def _lift_to_travel(self, quat, cancel_requested, deadline_s) -> SkillResult | None:
+        """옆으로 움직이기 전에 이동 높이까지 수직으로 올린다. 이미 높으면 아무것도 하지 않는다."""
+        pos, _ = self.backend.read_tcp_pose()
+        pos = np.asarray(pos, dtype=float).reshape(-1)
+        if pos.size != 3 or not np.all(np.isfinite(pos)):
+            return SkillResult(Result.FAULT, 'TCP_READ_FAILED')
+        if pos[2] >= self.cfg.travel_z_m - (self.cfg.travel_tolerance_m or self.cfg.pose_tolerance_m):
+            return None
+        out = self.backend.move_line(np.array([pos[0], pos[1], self.cfg.travel_z_m]), quat)
+        if out.completed or self._near_enough(out):
+            return None
+        return (self._interrupted(cancel_requested, deadline_s, out)
+                or SkillResult(Result.FAILED, out.reason_code or 'LIFT_FAILED'))
 
     def _near(self, measured, target) -> bool:
         p = np.asarray(measured, dtype=float).reshape(-1)
@@ -513,9 +556,12 @@ class StaticSkillExecutor:
             if goal_pos.size != 3 or np.any(goal_pos != 0.0):      # 기본 Pose(원점)는 지정 없음
                 pos, quat = goal_pos, np.asarray(goal_quat, dtype=float).reshape(-1)
         if pos is None:
-            if c.place_back_xyz_m is None:
+            if c.place_back_at_pick and self.last_pick_m is not None:
+                pos = self.last_pick_m + np.array([0.0, 0.0, c.place_back_raise_m])
+            elif c.place_back_xyz_m is not None:
+                pos = np.asarray(c.place_back_xyz_m, dtype=float).reshape(-1)
+            else:
                 return self._precondition('PLACE_BACK_POSE_UNSET')
-            pos = np.asarray(c.place_back_xyz_m, dtype=float).reshape(-1)
         if c.open_width_m is None:
             return self._precondition('OPEN_WIDTH_UNSET')
         if c.open_width_tolerance_m is None:
@@ -547,6 +593,8 @@ class StaticSkillExecutor:
                 return SkillResult(Result.TIMEOUT, 'DEADLINE', metrics)
             out = self.backend.move_line(goal, quat)
             metrics['pose_error_m'] = float(out.pose_error_m)
+            if name == 'TRANSIT' and self._near_enough(out):
+                continue
             if not out.completed:
                 return (self._interrupted(cancel_requested, deadline_s, out, metrics)
                         or SkillResult(Result.FAILED, out.reason_code or f'{name}_FAILED', metrics))

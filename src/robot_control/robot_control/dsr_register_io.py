@@ -1,6 +1,6 @@
 """Doosan 드라이버 서비스로 제어기 출력 레지스터를 읽고 쓰는 `resident_transport.RegisterIO` 구현.
 
-**실기 미검증.** `robot_controller_node`에 연결하지 않았다. 서비스 이름은 OFF-2 드라이버
+`robot_controller_node`가 `backend:=doosan`일 때 쓴다. 서비스 이름은 OFF-2 드라이버
 (`doosan-robot2`)와 `static_pick_place.doosan_client`가 쓴 것과 같다.
 
 - `<ns>/plc/get_output_register_int(address, timeout_ms)`: 응답 `value`는 DRL이 쓴 값의 하위 1바이트가 최상위
@@ -98,10 +98,15 @@ class RosServiceCaller:
             if client is None:
                 client = self.node.create_client(srv_type, name)
                 self._clients[(srv_type, name)] = client
-        if not client.service_is_ready():
-            if not client.wait_for_service(timeout_sec=max(0.0, deadline - self._clock())):
-                raise DsrError('SERVICE_UNAVAILABLE', name)
-        future = client.call_async(srv_type.Request(**fields))
+        try:
+            if not client.service_is_ready():
+                if not client.wait_for_service(timeout_sec=max(0.0, deadline - self._clock())):
+                    raise DsrError('SERVICE_UNAVAILABLE', name)
+            future = client.call_async(srv_type.Request(**fields))
+        except DsrError:
+            raise
+        except Exception as exc:   # noqa: BLE001 - 종료 중이라 ROS context가 닫혔다
+            raise DsrError('SERVICE_ERROR', f'{name}: {exc!r}') from exc
         done = threading.Event()
         future.add_done_callback(lambda _f: done.set())
         while not future.done():
@@ -121,6 +126,20 @@ class RosServiceCaller:
             raise DsrError('SERVICE_NO_RESPONSE', name)
         return res
 
+    def prepare(self, services, timeout_s: float = 5.0, settle_s: float = 0.5) -> None:
+        """client를 미리 만들고 서버를 기다린다. services = (형식, 이름) 열.
+
+        서버가 보인 직후의 첫 요청은 응답 경로가 아직 이어지지 않아 답을 잃을 수 있으므로 `settle_s`를 더 기다린다.
+        """
+        deadline = self._clock() + float(timeout_s)
+        with self._lock:
+            clients = {key: self._clients.setdefault(key, None) or self.node.create_client(*key) for key in services}
+            self._clients.update(clients)
+        for (_typ, name), client in clients.items():
+            if not client.wait_for_service(timeout_sec=max(0.0, deadline - self._clock())):
+                raise DsrError('SERVICE_UNAVAILABLE', name)
+        time.sleep(settle_s)
+
     def close(self) -> None:
         self._executor.shutdown(timeout_sec=1.0)
         self.node.destroy_node()
@@ -128,7 +147,7 @@ class RosServiceCaller:
 
 
 class DsrRegisterIO:
-    """`RegisterIO`(get·set·drl_start) over Doosan 서비스. **실기 미검증.**
+    """`RegisterIO`(get·set·drl_start) over Doosan 서비스.
 
     - `get(address)`: 응답 `value`를 `decode_register_byte`로 푼 0~255. 실패 응답·시간 초과는 예외(값을 만들지 않음).
     - `set(address, value)`: 0~127 정수만, `value << 24`로 보낸다(제어기는 최상위 바이트만 저장). 실패 응답이면
@@ -147,6 +166,12 @@ class DsrRegisterIO:
         self.call_timeout_s = float(call_timeout_s)
         self.drl_start_timeout_s = float(drl_start_timeout_s)
         self.register_timeout_ms = int(register_timeout_ms)
+
+    def services(self) -> list[tuple]:
+        """부를 서비스의 (형식, 이름). `RosServiceCaller.prepare`에 넘긴다."""
+        if self._types is None:
+            self._types = dsr_service_types()
+        return [(self._types[k], f'{self.ns}/{name}') for k, (_, name) in SERVICES.items()]
 
     def _call(self, key: str, timeout_s: float | None = None, **fields):
         if self._types is None:

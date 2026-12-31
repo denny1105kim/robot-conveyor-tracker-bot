@@ -278,3 +278,70 @@ def test_place_stone_release_reports_measured_hold_at_target():
     result = ex.place_stone(([0.1, 0.02, 0.03], QUAT), 0.002, 0.021)
     assert result.metrics['sync_held'] == 0.0
     assert result.released is True and result.metrics['tcp_z_m'] == pytest.approx(0.15)
+
+
+# ------------------------------------------------------------------ 실제 로봇 배치(이동 높이·파지 오프셋)
+class SiteBackend:
+    def __init__(self, pos=(0.675, 0.09, 0.20), short=()):
+        self.pos, self.short = np.array(pos, dtype=float), list(short)
+        self.log = []
+
+    def move_line(self, pos, quat):
+        pos = np.asarray(pos, dtype=float)
+        self.log.append(('move', tuple(np.round(pos, 4)), tuple(quat)))
+        err = self.short.pop(0) if self.short else 0.0
+        self.pos = pos
+        return MoveOutcome(err == 0.0, err, 'MOVE_NOT_REACHED' if err else '')
+
+    def read_tcp_pose(self):
+        return self.pos.copy(), np.array([0.0, 1.0, 0.0, 0.0])
+
+    def gripper_open(self, width):
+        self.log.append(('open', width))
+        return OpenOutcome(True, width)
+
+    def gripper_close(self, current):
+        self.log.append(('close', current))
+        return GripOutcome(0.0175, 149.0, True)
+
+
+def site_cfg(**kw):
+    return StaticSkillCfg(pose_tolerance_m=0.002, grip_min_width_m=0.015, grip_max_width_m=0.02,
+                          grip_min_current_ma=80.0, safe_z_m=0.27, open_width_tolerance_m=0.0015, open_width_m=0.0232,
+                          tool_quat_xyzw=(0.0, 1.0, 0.0, 0.0), grasp_offset_m=0.162, travel_z_m=0.2844,
+                          travel_tolerance_m=0.01, pick_open_width_m=0.0232, place_back_at_pick=True,
+                          place_back_raise_m=0.007, **kw)
+
+
+class _Clock:
+    def ros_now(self):
+        return 10.0
+
+
+def test_pick_travels_high_opens_first_and_lifts_back():
+    b = SiteBackend()
+    res = StaticSkillExecutor(b, site_cfg(), _Clock()).pick_stone((0.62, -0.05, -0.0176), 0.05, 150)
+    assert res.result == Result.OK and res.holding
+    assert [e[1] if e[0] == 'move' else e[0] for e in b.log] == [
+        (0.675, 0.09, 0.2844), (0.62, -0.05, 0.2844), 'open', (0.62, -0.05, 0.1444), 'close', (0.62, -0.05, 0.2844)]
+    assert all(e[2] == (0.0, 1.0, 0.0, 0.0) for e in b.log if e[0] == 'move')
+
+
+def test_small_misses_are_accepted_only_at_travel_height():
+    ok = StaticSkillExecutor(SiteBackend(pos=(0.6, 0.0, 0.3), short=[0.004, 0.0, 0.003]), site_cfg(), _Clock())
+    assert ok.pick_stone((0.62, -0.05, -0.0176), 0.05, 150).result == Result.OK
+    low = StaticSkillExecutor(SiteBackend(pos=(0.6, 0.0, 0.3), short=[0.0, 0.004]), site_cfg(), _Clock())
+    assert low.pick_stone((0.62, -0.05, -0.0176), 0.05, 150).reason_code == 'MOVE_NOT_REACHED'
+    far = StaticSkillExecutor(SiteBackend(pos=(0.6, 0.0, 0.3), short=[0.02]), site_cfg(), _Clock())
+    assert far.pick_stone((0.62, -0.05, -0.0176), 0.05, 150).result == Result.FAILED
+
+
+def test_place_back_returns_the_stone_to_where_it_was_picked():
+    b = SiteBackend()
+    ex = StaticSkillExecutor(b, site_cfg(), _Clock())
+    assert ex.safe_retreat(False, True).reason_code == 'PLACE_BACK_POSE_UNSET'          # 집은 적이 없다
+    ex.pick_stone((0.62, -0.05, -0.0176), 0.05, 150)
+    b.log.clear()
+    res = ex.safe_retreat(False, True)
+    assert (res.result, res.released) == (Result.OK, True)
+    assert ('move', (0.62, -0.05, 0.1514), (0.0, 1.0, 0.0, 0.0)) in b.log

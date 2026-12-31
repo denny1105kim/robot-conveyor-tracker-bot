@@ -1,13 +1,15 @@
-"""Doosan E0509 정적 skill backend 어댑터(`skill_logic.StaticBackend`). **실기 미검증.**
+"""Doosan E0509 skill backend 어댑터(`skill_logic.StaticBackend`). `robot_controller_node`의 `backend:=doosan`.
 
-`robot_controller_node`의 `backend` 선택지에 연결하지 않는다. 연결 방법과 OFF-2에서 확인할 것은이다.
+이동·그리퍼 순서와 수치는 2026-11-14 현장에서 쓴 tools/robot/moving_drop.py와 같다. 이 backend를 거친 전체 사이클은
+가상 드라이버로만 확인했다.
 
 - 팔은 좁은 client 계약(`DoosanMotionClient`, Doosan 단위)으로만 다룬다: 비동기 직선 이동(`move_line_async`,
   드라이버 `motion/move_line`의 `sync_type=1` 자리), `move_stop`, TCP 읽기(`current_posx`), 로봇·DRL 상태.
   SI ↔ Doosan 변환은 `motion_adapter`가 한다.
-- DRL 프로그램이 STOP·LAST가 아니면(PLAY·HOLD) 이동을 보내지 않는다(`DRL_BUSY`). 2026-11-09 현장에서 DRL이 PLAY인
-  동안 보낸 move_line은 움직이지 않고 끝났다. 그리퍼 상주 루프도 PLAY인 DRL이므로, 루프가 도는 동안은 이 규칙으로
-  이동을 거부한다(상주 루프 중 이동 수락 여부는 OFF-2 확인 항목).
+- DRL이 PLAY·HOLD이면 이동을 보내지 않는다(`DRL_BUSY`). 단, 우리 그리퍼 상주 루프가 도는 PLAY는 허용한다:
+  2026-11-14 현장에서 루프가 도는 동안 move_line이 정상으로 움직였다. HOLD는 언제나 거부한다.
+- 이동 전에 작업 공간과 IK(3번 관절의 특이점 여유)를 확인한다(`check_target`, 설정이 있을 때).
+- 수직 이동(XY 변위 1 mm 이하)은 `v_vertical_mps`·`a_vertical_mps2`로 보낸다.
 - 이동은 측정 TCP가 목표 위치 `reach_tol_m`·자세 `reach_tol_rad` 안이고 로봇 상태가 STANDBY일 때만 완료다.
   지령을 받고도 `start_grace_s` 안에 MOVING이 보이지 않고 도착하지 않았으면 `MOVE_NOT_STARTED`, 움직였다가
   목표 밖에서 멈췄으면 `MOVE_NOT_REACHED`, `거리/속도 + move_timeout_margin_s`를 넘으면 `MOVE_TIMEOUT`이다.
@@ -24,13 +26,15 @@ from typing import Callable, Protocol
 
 import numpy as np
 
-from .dsr_register_io import DRL_IDLE_STATES, ROBOT_STATE_STANDBY, DsrError
+from .dsr_register_io import DRL_IDLE_STATES, DRL_STATE_PLAY, ROBOT_STATE_STANDBY, DsrError
 from .gripper_adapter import RESULT_OK, GripperError
-from .motion_adapter import (MotionError, accel_si_to_doosan, pose_doosan_to_si, pose_si_to_doosan,
+from .intercept_place import OPEN_FAILED, OPENED, OPENING, move_time_s
+from .motion_adapter import (MotionError, accel_si_to_doosan, joint_deg_to_rad, pose_doosan_to_si, pose_si_to_doosan,
                              quat_to_matrix, rotation_error, speed_si_to_doosan)
 from .skill_logic import GripOutcome, MoveOutcome, OpenOutcome
 
 ROBOT_STATE_MOVING = 2
+VERTICAL_XY_M = 0.001
 # 움직이지 않는 로봇 상태: STANDBY 1, SAFE_OFF 3, SAFE_STOP 5(tools/robot/e0509_ctl.py 이름표). 실기 전이는 OFF-2 확인
 STOPPED_ROBOT_STATES = frozenset({1, 3, 5})
 
@@ -41,6 +45,7 @@ class DoosanMotionClient(Protocol):
     def move_line_async(self, posx: list[float], vel: list[float], acc: list[float]) -> bool: ...
     def move_stop(self) -> bool: ...
     def current_posx(self) -> list[float]: ...
+    def ik_joints_deg(self, posx: list[float]) -> list[float]: ...
     def robot_state(self) -> int: ...
     def drl_state(self) -> int: ...
 
@@ -59,10 +64,15 @@ class DoosanBackendCfg:
     cancel_stop_timeout_s: float = 0.4  # cancel 0.5 s − 폴링 1주기 이상 여유
     stop_timeout_s: float = 2.0         # Stop 확인 대기 2 s
     gripper_current_ma: int | None = None   # None = 그리퍼 adapter 기본 전류
+    v_vertical_mps: float | None = None     # None = v_mps
+    a_vertical_mps2: float | None = None    # None = a_mps2
+    workspace_min_m: tuple | None = None    # 이동 목표(TCP) 상자. None = 확인하지 않음
+    workspace_max_m: tuple | None = None
+    j3_min_rad: float | None = None         # IK 3번 관절 최소 크기(팔이 펴진 특이점). None = IK 확인 안 함
 
     def __post_init__(self):
         for name, value in self.__dict__.items():
-            if name == 'gripper_current_ma':
+            if name.startswith('workspace') or value is None:
                 continue
             if not math.isfinite(float(value)) or float(value) <= 0.0:
                 raise ValueError(f'{name}: 유한한 양수 필요')
@@ -94,26 +104,29 @@ class DoosanBackend:
             target = np.asarray(target_pos_m, dtype=float).reshape(-1)
             target_rot = quat_to_matrix(target_quat_xyzw)
             posx = pose_si_to_doosan(target, target_quat_xyzw)
-            vel = speed_si_to_doosan([c.v_mps, 0.0, 0.0], [c.ang_v_radps, 0.0, 0.0])
-            acc = accel_si_to_doosan(c.a_mps2, c.ang_a_radps2)
         except MotionError:
             return MoveOutcome(False, math.inf, 'RANGE')
+        reason = self.check_target(target, target_quat_xyzw)
+        if reason:
+            return MoveOutcome(False, math.inf, reason)
         try:
-            if int(self.client.drl_state()) not in DRL_IDLE_STATES:
-                return MoveOutcome(False, math.inf, 'DRL_BUSY')
-            if int(self.client.robot_state()) != ROBOT_STATE_STANDBY:
-                return MoveOutcome(False, math.inf, 'NOT_STANDBY')
+            reason = self._not_ready()
+            if reason:
+                return MoveOutcome(False, math.inf, reason)
             try:
                 start, start_rot = self._measure()
             except MotionError:                                  # 비유한 측정: 지령 뒤 측정 실패와 같은 이유
                 return MoveOutcome(False, math.inf, 'TCP_READ_FAILED')
             err, rot_err = self._errors(start, start_rot, target, target_rot)
+            v, a = self._speed(start, target)
+            vel = speed_si_to_doosan([v, 0.0, 0.0], [c.ang_v_radps, 0.0, 0.0])
+            acc = accel_si_to_doosan(a, c.ang_a_radps2)
             if not self.client.move_line_async(posx, [vel[0], vel[3]], list(acc)):
                 return MoveOutcome(False, err, 'MOVE_REJECTED')
         except DsrError as exc:
             return MoveOutcome(False, math.inf, exc.reason)
         t0 = self.clock.steady_now()
-        limit = t0 + max(err / c.v_mps, rot_err / c.ang_v_radps) + c.move_timeout_margin_s
+        limit = t0 + max(move_time_s(err, v, a), rot_err / c.ang_v_radps) + c.move_timeout_margin_s
         seen_moving = False
         while True:
             if self._stopped:
@@ -143,13 +156,65 @@ class DoosanBackend:
             if self.clock.steady_now() - t0 >= c.start_grace_s:
                 return MoveOutcome(False, err, 'MOVE_NOT_STARTED')
 
-    def _halt(self, target, err: float, reason: str) -> MoveOutcome:
-        """move_stop → 정지 상태 확인 → 멈춘 자리의 측정 오차. 확인하지 못하면 STOP_NOT_CONFIRMED."""
+    def _speed(self, start, target) -> tuple[float, float]:
+        c = self.cfg
+        if c.v_vertical_mps is not None and float(np.linalg.norm((target - start)[:2])) <= VERTICAL_XY_M:
+            return c.v_vertical_mps, c.a_vertical_mps2 or c.a_mps2
+        return c.v_mps, c.a_mps2
+
+    def _not_ready(self) -> str:
+        """이동 지령을 보낼 수 없으면 이유, 있으면 ''."""
+        drl = int(self.client.drl_state())
+        loop = drl == DRL_STATE_PLAY and bool(getattr(self.gripper, 'started', False))
+        if drl not in DRL_IDLE_STATES and not loop:
+            return 'DRL_BUSY'
+        return '' if int(self.client.robot_state()) == ROBOT_STATE_STANDBY else 'NOT_STANDBY'
+
+    def check_target(self, pos_m, quat_xyzw) -> str:
+        """목표가 작업 공간 밖이거나 특이점에 가까우면 이유, 갈 수 있으면 ''."""
+        c = self.cfg
+        pos = np.asarray(pos_m, dtype=float).reshape(-1)
+        if c.workspace_min_m is not None and np.any(pos < np.asarray(c.workspace_min_m) - 1e-9):
+            return 'OUT_OF_WORKSPACE'
+        if c.workspace_max_m is not None and np.any(pos > np.asarray(c.workspace_max_m) + 1e-9):
+            return 'OUT_OF_WORKSPACE'
+        if c.j3_min_rad is None:
+            return ''
+        try:
+            joints = self.client.ik_joints_deg(pose_si_to_doosan(pos, quat_xyzw))
+        except MotionError:
+            return 'RANGE'
+        except DsrError as exc:
+            return 'IK_FAILED' if exc.reason in ('SERVICE_FAILED', 'SERVICE_BAD_RESPONSE') else exc.reason
+        return '' if joint_deg_to_rad(abs(joints[2])) >= c.j3_min_rad else 'UNREACHABLE'
+
+    def start_move(self, pos_m, quat_xyzw, v_mps: float, a_mps2: float) -> str:
+        """비동기 직선 이동만 보낸다. 도착은 부른 쪽이 TCP로 본다. 거절 이유 또는 ''."""
+        if self._stopped:
+            return 'STOPPED'
+        c = self.cfg
+        try:
+            reason = self._not_ready()
+            if reason:
+                return reason
+            vel = speed_si_to_doosan([v_mps, 0.0, 0.0], [c.ang_v_radps, 0.0, 0.0])
+            ok = self.client.move_line_async(pose_si_to_doosan(pos_m, quat_xyzw), [vel[0], vel[3]],
+                                             list(accel_si_to_doosan(a_mps2, c.ang_a_radps2)))
+        except (DsrError, MotionError) as exc:
+            return getattr(exc, 'reason', 'RANGE')
+        return '' if ok else 'MOVE_REJECTED'
+
+    def halt(self) -> bool:
+        """움직이는 중이면 멈추고 정지 상태를 확인한다(정지 유지는 걸지 않는다)."""
         try:
             sent = bool(self.client.move_stop())
         except DsrError:
-            sent = False
-        if not sent or not self._wait_stopped(self.cfg.cancel_stop_timeout_s):
+            return False
+        return sent and self._wait_stopped(self.cfg.cancel_stop_timeout_s)
+
+    def _halt(self, target, err: float, reason: str) -> MoveOutcome:
+        """move_stop → 정지 상태 확인 → 멈춘 자리의 측정 오차. 확인하지 못하면 STOP_NOT_CONFIRMED."""
+        if not self.halt():
             return MoveOutcome(False, err, 'STOP_NOT_CONFIRMED')
         try:
             pos, _ = self._measure()
@@ -240,3 +305,56 @@ class DoosanBackend:
         if res.result != RESULT_OK:
             return GripOutcome(None, None, None, res.reason_code or 'GRIP_FAILED')
         return GripOutcome(res.width_m, res.current_ma, res.holding, '')
+
+
+class DoosanInterceptTransport:
+    """고정 해제점 투입(`intercept_place.InterceptPlacer`)의 Doosan 구현."""
+
+    def __init__(self, backend: DoosanBackend, quat_xyzw, side_pos_m, travel_z_m: float):
+        self.backend = backend
+        self.quat = tuple(float(v) for v in quat_xyzw)
+        self.side_pos_m = side_pos_m             # 후퇴 뒤 비켜설 자리(벨트 옆). None이면 들어 올리기만 한다
+        self.travel_z_m = float(travel_z_m)
+
+    def tcp_position(self):
+        return self.backend.read_tcp_pose()[0]
+
+    def check_target(self, pos_m) -> str:
+        return self.backend.check_target(pos_m, self.quat)
+
+    def arm_open(self, width_m: float) -> None:
+        # 쥔 전류 그대로 예약한다. 전류를 바꾸면 루프가 트리거 뒤 Modbus 쓰기를 한 번 더 해 늦어진다
+        self.backend.gripper.arm_open(width_m, self.backend.cfg.gripper_current_ma)
+
+    def start_move(self, pos_m, v_mps: float, a_mps2: float) -> str:
+        return self.backend.start_move(pos_m, self.quat, v_mps, a_mps2)
+
+    def trigger_open(self) -> bool:
+        try:
+            self.backend.gripper.trigger_open()
+        except (GripperError, DsrError):
+            return False
+        return True
+
+    def open_progress(self):
+        try:
+            executed, width = self.backend.gripper.open_progress()
+        except GripperError as exc:
+            return (OPEN_FAILED if exc.reason == 'RESIDENT_WRITE_FAILED' else OPENING), math.nan
+        except DsrError:
+            return OPENING, math.nan             # 읽기 한 번의 실패는 다음 주기에 다시 본다
+        return (OPENED if executed else OPENING), width
+
+    def halt(self) -> bool:
+        return self.backend.halt()
+
+    def retreat(self):
+        pos = self.tcp_position()
+        for goal in ([pos[0], pos[1], self.travel_z_m], self.side_pos_m):
+            if goal is None:
+                continue
+            out = self.backend.move_line(goal, self.quat)
+            # 이동 높이에서 몇 mm 덜 가는 자세가 있다(2026-11-14). 멈춘 것을 확인했으면 이어서 간다
+            if not out.completed and out.reason_code != 'MOVE_NOT_REACHED':
+                return out.reason_code or 'RETREAT_FAILED', self.tcp_position()
+        return '', self.tcp_position()

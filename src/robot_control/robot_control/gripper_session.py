@@ -16,11 +16,12 @@ from robot_control.gripper_adapter import GripperAdapter, GripResult, OpenResult
 
 @dataclass(frozen=True)
 class GripperEvent:
-    name: str                          # ensure_open / fire_open / grasp
+    name: str                          # ensure_open / fire_open / trigger_open / grasp
     skipped: bool
     width_m: float | None
     t_cmd: float | None = None
     t_done: float | None = None
+    t_motion: float | None = None      # 손가락이 움직이기 시작한 것을 본 시각
 
 
 class GripperSession:
@@ -58,7 +59,8 @@ class GripperSession:
             return None
         self._armed = None
         result = self.adapter.open(width_m, current_limit_ma)
-        self.events.append(GripperEvent('ensure_open', False, result.width_m, result.t_cmd, result.t_done))
+        self.events.append(GripperEvent('ensure_open', False, result.width_m, result.t_cmd, result.t_done,
+                                        result.t_motion_start))
         return result
 
     def arm_open(self, width_m: float, current_limit_ma: int | None = None) -> None:
@@ -78,13 +80,35 @@ class GripperSession:
         self.events.append(GripperEvent('fire_open', False, result.width_m, result.t_cmd, result.t_done))
         return result
 
+    def trigger_open(self) -> None:
+        """예약한 열기를 보내기만 한다. 고정 해제점 투입이 정한 시각에 부르고 `open_progress`로 확인한다."""
+        self._require_started()
+        if self._armed is None:
+            raise PreconditionError('NOT_ARMED')
+        self._armed = None
+        self.adapter.trigger_prepared()
+        self.events.append(GripperEvent('trigger_open', False, None))
+
+    def open_progress(self) -> tuple[bool, float]:
+        self._require_started()
+        return self.adapter.open_progress()
+
     def grasp(self, current_limit_ma: int) -> GripResult:
         """닫아 쥔다. 목표 레지스터를 덮어쓰므로 앞선 예약은 무효가 된다."""
         self._require_started()
         self._armed = None
         result = self.adapter.close(current_limit_ma)
-        self.events.append(GripperEvent('grasp', False, result.width_m, result.t_cmd, result.t_done))
+        self.events.append(GripperEvent('grasp', False, result.width_m, result.t_cmd, result.t_done,
+                                        result.t_motion_start))
         return result
+
+    @property
+    def last_response_s(self) -> float:
+        """마지막으로 측정한 지령 → 움직임 시작 시간. 잰 적이 없으면 0."""
+        for e in reversed(self.events):
+            if e.t_cmd is not None and e.t_motion is not None:
+                return e.t_motion - e.t_cmd
+        return 0.0
 
     def summary(self) -> dict:
         sent = [e for e in self.events if not e.skipped]

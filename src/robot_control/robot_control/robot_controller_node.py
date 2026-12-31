@@ -2,6 +2,9 @@
 
 판단은 `skill_logic.py`(정적 skill)와 `dynamic_place.py`(DynamicPlace·동기 유지 후퇴)가 한다. 기본 backend는
 `disabled`이며 어떤 파라미터도 실기 연결을 암묵적으로 만들지 않는다. `backend:=fake`는 시뮬레이션 값만 쓴다.
+`backend:=doosan`은 configure에서 드라이버(`/<namespace>`)에 연결하고 그리퍼 상주 루프를 확인·기동한다. 실패하면
+configure가 실패하고 노드는 활성화되지 않는다.
+DynamicPlace의 `MODE_INTERCEPT`(고정 해제점)는 `intercept_place.py`가 실행한다. `backend:=doosan`은 이 방식만 쓴다.
 DynamicPlace는 해제 transport가 있을 때만 실행하고(`backend:=fake`의 `SimulatedPlaceTransport`), 없으면
 PRECONDITION(`PLANNER_NOT_READY`)으로 닫는다. 계획은 `drop/intercept_plan`, track은 `objects/tracked`, 벨트는
 `belt/measured_motion`에서 받는다.
@@ -22,7 +25,7 @@ from dataclasses import fields, replace
 import numpy as np
 import rclpy
 from builtin_interfaces.msg import Time
-from drop_interfaces.action import DynamicPlace, MoveToPose, PickStone, PlaceStone, SafeRetreat
+from drop_interfaces.action import DropTask, DynamicPlace, MoveToPose, PickStone, PlaceStone, SafeRetreat
 from drop_interfaces.msg import BeltMotion, Heartbeat, InterceptPlan, RobotStatus, TrackedObjectArray
 from drop_interfaces.srv import Stop
 from geometry_msgs.msg import Point, Pose, Quaternion
@@ -41,8 +44,12 @@ from std_msgs.msg import Header
 from .belt_sync import PlanSample, SyncConfig
 from .dynamic_place import (BeltInfo, DynamicPlaceCfg, DynamicPlaceSequencer, GateLimits, KeepSyncRetreat,
                             PlaceGoal, TrackInfo, run_keep_sync_retreat)
+from .doosan_setup import DOOSAN_PARAMS, connect_doosan
 from .fake_backend import SimulatedBackend
 from .fake_place_transport import SimulatedPlaceTransport
+from .gripper_adapter import GripperError
+from .dsr_register_io import DsrError
+from .intercept_place import SKIP_REASONS, InterceptCfg, InterceptPlacer, SimulatedInterceptTransport
 from .node_shutdown import ShutdownGuard
 from .skill_logic import Result, SkillResult, StaticSkillCfg, StaticSkillExecutor
 from .stop_latch import ERROR_STOP_LATCHED, StopLatch
@@ -60,7 +67,7 @@ POLL_S = 0.01
 SHARED_DYNAMIC_KEYS = {'safe_z_m': 'safe_z_m', 'open_width_tolerance_m': 'open_width_tolerance_m'}
 # 빈 배열이 기본값(미설정)인 실수 배열 파라미터. 빈 목록으로 선언하면 rclpy가 BYTE_ARRAY로 정해 실수 배열 덮어쓰기를
 # 거부하므로 동적 형식으로 선언한다
-ARRAY_PARAMS = ('standby_pose', 'safe_pose', 'place_back_xyz_m')
+ARRAY_PARAMS = ('standby_pose', 'safe_pose', 'place_back_xyz_m', 'intercept.side_xyz_m')
 STOP_HISTORY_MAX = 100        # stop_history_json에 남기는 최근 Stop 수(받을 수 없는 정지 확인을 감시 노드가 재시도해도 유한)
 # DynamicPlace commit 뒤에도 개방을 확인하지 못한 결과: 그리퍼 상태를 바꾸지 않는다(쥔 채일 수 있다)
 OPEN_UNCONFIRMED = ('OPEN_NOT_CONFIRMED', 'OPEN_WIDTH')
@@ -134,6 +141,8 @@ class RobotControllerNode(LifecycleNode):
         self.backend_name = str(self.get_parameter('backend').value)
         self._goal_abort = None
         self.place_transport = None
+        self.intercept_transport = None
+        self.doosan = None                      # DoosanConnection(backend:=doosan, configure 뒤)
         self.backend = self._make_backend()
         self.skill = StaticSkillExecutor(self.backend, self.cfg, self, active=self._active)
         self._inbox = threading.Lock()
@@ -174,6 +183,14 @@ class RobotControllerNode(LifecycleNode):
             'grip_min_width_m': -1.0,
             'grip_max_width_m': -1.0,
             'grip_min_current_ma': -1.0,
+            'grasp_offset_m': 0.0,
+            'travel_z_m': -1.0,
+            'travel_tolerance_m': -1.0,
+            'pick_open_width_m': -1.0,
+            'place_back_at_pick': False,
+            'place_back_raise_m': 0.0,
+            'tool_quat_xyzw': [0.0, 0.0, 0.0, 1.0],
+            'intercept.open_tolerance_m': 0.001,    # 목표 폭보다 이만큼 좁아도 열린 것으로 본다
             'move_v_mps': 0.03,
             'move_a_mps2': 0.05,
             'close_pulse': -1,
@@ -195,6 +212,10 @@ class RobotControllerNode(LifecycleNode):
             self.declare_parameter(name, value)
         for name in ARRAY_PARAMS:
             self.declare_parameter(name, [], ParameterDescriptor(dynamic_typing=True))
+        for name, value in DOOSAN_PARAMS.items():
+            self.declare_parameter(name, value, ParameterDescriptor(dynamic_typing=isinstance(value, list)))
+        for f in fields(InterceptCfg):
+            self.declare_parameter(f'intercept.{f.name}', float(f.default))
         for f in fields(DynamicPlaceCfg):
             if f.name not in SHARED_DYNAMIC_KEYS:
                 self.declare_parameter(f'dynamic.{f.name}', float(f.default))
@@ -236,10 +257,19 @@ class RobotControllerNode(LifecycleNode):
             move_a_mps2=float(self.get_parameter('move_a_mps2').value),
             place_back_xyz_m=_xyz_or_none(self, 'place_back_xyz_m'),
             open_width_m=_float_or_none(self, 'dynamic.open_width_m'),
+            tool_quat_xyzw=tuple(float(v) for v in self.get_parameter('tool_quat_xyzw').value),
+            grasp_offset_m=float(self.get_parameter('grasp_offset_m').value),
+            travel_z_m=_float_or_none(self, 'travel_z_m'),
+            travel_tolerance_m=_float_or_none(self, 'travel_tolerance_m'),
+            pick_open_width_m=_float_or_none(self, 'pick_open_width_m'),
+            place_back_at_pick=bool(self.get_parameter('place_back_at_pick').value),
+            place_back_raise_m=float(self.get_parameter('place_back_raise_m').value),
         )
 
     def _make_backend(self):
-        if self.backend_name == 'disabled':
+        self.intercept_cfg = InterceptCfg(**{f.name: float(self.get_parameter(f'intercept.{f.name}').value)
+                                             for f in fields(InterceptCfg)})
+        if self.backend_name in ('disabled', 'doosan'):          # doosan은 configure에서 연결한다
             return None
         if self.backend_name == 'fake':
             pose = ((float(self.get_parameter('fake_tcp_x_m').value),
@@ -260,12 +290,39 @@ class RobotControllerNode(LifecycleNode):
                 abort_sync_hold_s=float(self.get_parameter('fake_abort_sync_hold_s').value),
                 cmd_hold_s=float(self.get_parameter('fake_cmd_hold_s').value),
                 grip_width_m=float(self.get_parameter('fake_grip_width_m').value))
+            self.intercept_transport = SimulatedInterceptTransport(
+                self, backend, _xyz_or_none(self, 'intercept.side_xyz_m'), self._retreat_z(),
+                grip_width_m=float(self.get_parameter('fake_grip_width_m').value))
             return backend
         self.get_logger().error(f'알 수 없는 backend={self.backend_name!r}; disabled로 둔다')
         return None
 
     # ------------------------------------------------------------ lifecycle
+    def _retreat_z(self) -> float:
+        z = self.cfg.travel_z_m if self.cfg.travel_z_m is not None else self.cfg.safe_z_m
+        return math.nan if z is None else z
+
+    def _connect_doosan(self) -> bool:
+        try:
+            self.doosan = connect_doosan(lambda k: self.get_parameter(k).value, self.cfg, self,
+                                         _xyz_or_none(self, 'intercept.side_xyz_m'), self._backend_abort)
+        except (GripperError, DsrError, ValueError, ImportError) as exc:      # ImportError = dsr_msgs2 없음
+            self.get_logger().error(f'Doosan 연결 실패: {exc}')
+            return False
+        self.backend, self.intercept_transport = self.doosan.backend, self.doosan.transport
+        self.skill.backend = self.backend
+        self.get_logger().info('Doosan 연결 완료, 그리퍼 상주 루프 동작 중')
+        return True
+
+    def _disconnect_doosan(self) -> None:
+        if self.doosan is not None:
+            self.doosan.close()
+            self.doosan = self.backend = self.intercept_transport = None
+            self.skill = StaticSkillExecutor(None, self.cfg, self, active=self._active)
+
     def on_configure(self, state):
+        if self.backend_name == 'doosan' and self.doosan is None and not self._connect_doosan():
+            return TransitionCallbackReturn.FAILURE
         self.state_id = State.PRIMARY_STATE_INACTIVE
         return TransitionCallbackReturn.SUCCESS
 
@@ -319,12 +376,18 @@ class RobotControllerNode(LifecycleNode):
         return TransitionCallbackReturn.SUCCESS
 
     def on_cleanup(self, state):
+        self._disconnect_doosan()
         self.state_id = State.PRIMARY_STATE_UNCONFIGURED
         return TransitionCallbackReturn.SUCCESS
 
     def on_shutdown(self, state):
+        self._disconnect_doosan()
         self.state_id = State.PRIMARY_STATE_FINALIZED
         return TransitionCallbackReturn.SUCCESS
+
+    def destroy_node(self):
+        self._disconnect_doosan()
+        return super().destroy_node()
 
     # ------------------------------------------------------------ goal
     def _on_goal(self, _goal_request):
@@ -396,6 +459,8 @@ class RobotControllerNode(LifecycleNode):
                 res = self.skill.safe_retreat(bool(goal.keep_sync), bool(goal.place_back),
                                               goal.place_back_pose, deadline_s, cancel, feedback,
                                               keep_sync_retreat=runner)
+            elif int(goal.mode) == DropTask.Goal.MODE_INTERCEPT:
+                res = self._intercept_place(goal, goal_handle, deadline_s)
             elif self.place_transport is None:
                 res = self.skill.dynamic_place()
             else:
@@ -517,6 +582,42 @@ class RobotControllerNode(LifecycleNode):
         finally:
             self.skill.authority.release('dynamic_place')
 
+    def _intercept_place(self, goal, goal_handle, deadline_s):
+        """고정 해제점 투입. 판단과 시각은 `intercept_place.InterceptPlacer`가 정한다."""
+        if self.intercept_transport is None:
+            return SkillResult(Result.PRECONDITION, 'BACKEND_DISABLED', released=False)
+        if self.cfg.safe_z_m is None:
+            return SkillResult(Result.PRECONDITION, 'SAFE_Z_UNSET', released=False)
+        if not self.skill.authority.acquire('intercept_place'):
+            return SkillResult(Result.PRECONDITION, 'BUSY', released=False)
+
+        def plan():
+            with self._inbox:
+                found = [p for _, _, p in self._plans if p.plan_id == goal.plan_id and p.epoch == goal.target_epoch]
+            return max(found, key=lambda p: p.revision, default=None)
+
+        def feedback(phase, metrics, done, revision):
+            msg = DynamicPlace.Feedback(phase=phase, plan_revision=int(revision), phase_done=bool(done),
+                                        e_xy=math.nan, v_rel=math.nan)
+            if done:
+                msg.metric_keys, msg.metric_values = list(metrics), [float(v) for v in metrics.values()]
+            goal_handle.publish_feedback(msg)
+        quiet = self.doosan.monitor.quiet if self.doosan is not None else (lambda _on: None)
+        placer = InterceptPlacer(
+            self.intercept_transport, self.intercept_cfg, self, time.sleep, plan, self.cfg.safe_z_m,
+            cancel=lambda: bool(goal_handle.is_cancel_requested) or not rclpy.ok(),
+            stop=lambda: bool(self._stop_requested or self.stop_latch.latched), feedback=feedback, quiet=quiet)
+        try:
+            width = float(goal.open_width)
+            res = placer.run(width, width - float(self.get_parameter('intercept.open_tolerance_m').value),
+                             deadline_s or 0.0)
+        finally:
+            self.skill.authority.release('intercept_place')
+        log = self.get_logger().info if res.result == Result.OK or res.reason_code in SKIP_REASONS \
+            else self.get_logger().warning
+        log(f'InterceptPlace {res.result.name} {res.reason_code} {json.dumps(placer.log)}')
+        return res
+
     def _keep_sync_runner(self, goal_handle, deadline_s):
         """SafeRetreat(keep_sync=true) 구간: 마지막 DynamicPlace 계획 속도로 XY를 유지하며 안전 높이까지.
 
@@ -612,10 +713,12 @@ class RobotControllerNode(LifecycleNode):
             msg.holding = False
             msg.gripper_alive = False
         else:
-            pos, quat = self.backend.read_tcp_pose()
-            msg.connected = True
-            msg.ready = self.stop_latch.ready(self._active, protective_stop=False)
-            msg.protective_stop = False
+            st = self.doosan.monitor.latest() if self.doosan is not None else None
+            pos, quat = self.backend.read_tcp_pose() if st is None else (st.position_m, st.quat_xyzw)
+            msg.connected = st is None or st.connected
+            msg.protective_stop = st is not None and st.protective_stop
+            msg.ready = (self.stop_latch.ready(self._active, protective_stop=msg.protective_stop)
+                         and (st is None or st.ready))
             msg.tcp_pose = Pose(position=Point(x=float(pos[0]), y=float(pos[1]), z=float(pos[2])),
                                 orientation=Quaternion(x=float(quat[0]), y=float(quat[1]),
                                                        z=float(quat[2]), w=float(quat[3])))
@@ -624,14 +727,20 @@ class RobotControllerNode(LifecycleNode):
             msg.gripper_open = not msg.holding
             msg.gripper_width = float(g['width_m'])
             msg.gripper_current = float(g['current_ma'])
-            msg.gripper_alive = True
+            msg.gripper_alive = st is None or st.gripper_alive
+            if st is not None:
+                msg.gripper_error_bits = st.gripper_error_bits
+                msg.gripper_response_s = float(self.doosan.session.last_response_s)
         self.status_pub.publish(msg)
+
+    def _protective_stop(self) -> bool:
+        return self.doosan is not None and self.doosan.monitor.latest().protective_stop
 
     def _on_heartbeat(self):
         if not self._active or self.hb_pub is None:
             return
         self._seq += 1
-        code = self.stop_latch.heartbeat_code(protective_stop=False)
+        code = self.stop_latch.heartbeat_code(protective_stop=self._protective_stop())
         msg = Heartbeat(node_name='robot_controller_node', lifecycle_state=self.state_id,
                         seq=self._seq, error_code=code,
                         detail='STOP_LATCHED' if code == ERROR_STOP_LATCHED else '')
@@ -646,7 +755,7 @@ class RobotControllerNode(LifecycleNode):
             with self._lock:
                 was_latched = self.stop_latch.latched
                 code = self.stop_latch.release(str(p.value), goal_active=self._active_goal,
-                                               protective_stop=False)
+                                               protective_stop=self._protective_stop())
             if code:
                 self.get_logger().warning(f'정지 유지 해제 거부: {code}')
                 return SetParametersResult(successful=False, reason=code)

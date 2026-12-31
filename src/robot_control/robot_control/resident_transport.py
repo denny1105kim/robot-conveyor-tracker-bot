@@ -2,7 +2,7 @@
 
 PC는 그리퍼와 직접 통신하지 않는다. 명령 레지스터에 쓰고, 루프가 올려 둔 상태 레지스터를 읽는다.
 `GripperAdapter`가 요구하는 transport 계약(읽기·쓰기·트리거·루프 기동·생존 카운터)을 만족한다.
-실기 미검증: 레지스터 방향·값 해석과 루프 안 왕복 시간은 OFF-2에서 확인한다.
+레지스터 방향·값 해석은 2026-11-14 현장(tools/robot/moving_drop.py)에서 확인했다.
 """
 from __future__ import annotations
 
@@ -15,6 +15,9 @@ from robot_control.gripper_adapter import MODBUS, MODEL_NUMBER_RH_P12_RN_A, Grip
 
 _DRL = Path(__file__).with_name('drl') / 'gripper_resident.drl'
 INIT_OK = 1
+DRL_PLAY = 0
+ATTACH_WATCH_S = 1.8                 # 도는 루프의 생존 카운터가 바뀌는지 보는 시간(상태 갱신 약 0.8 s)
+CURRENT_BASED_POSITION_MODE = 5
 CMD_OK = 0
 
 
@@ -87,8 +90,31 @@ class ResidentLoopTransport:
         self._last_seq: int | None = None   # 마지막으로 트리거한 seq
 
     # ------------------------------------------------------------ 기동·종료
+    def attach(self) -> bool:
+        """이미 돌고 있는 우리 루프에 붙는다. DRL이 멈춰 있으면 False, 다른 DRL이 돌면 예외.
+
+        시작 표시(init)만 보고 다시 띄우면 안 된다: 도는 루프의 표시가 0으로 읽힌 적이 있고(2026-11-14 현장), 그때
+        다시 띄우면 표시만 지워진 채 `DRL_BUSY`로 막힌다. 생존 카운터가 오르면 우리 루프로 보고 표시를 다시 세운다.
+        """
+        drl_state = getattr(self.io, 'drl_state', None)
+        if drl_state is None or int(drl_state()) != DRL_PLAY:
+            return False
+        r = self.regs
+        if int(self.io.get(r.init)) != INIT_OK:
+            before = int(self.io.get(r.alive))
+            self._sleep(ATTACH_WATCH_S)
+            if (int(self.io.get(r.alive)) == before or int(self.io.get(r.mode)) != CURRENT_BASED_POSITION_MODE
+                    or int(self.io.get(r.error)) != 0):
+                raise GripperFault('DRL_BUSY', detail='다른 DRL이 돌고 있다')
+            if not self.io.set(r.init, INIT_OK):
+                raise GripperFault('RESIDENT_INIT', detail='init write')
+        return True
+
     def start_resident_loop(self) -> bool:
-        """DRL을 띄우고 시작 상태가 올라올 때까지 기다린다. 정상(1)이 아니면 예외."""
+        """돌고 있으면 붙고, 아니면 DRL을 띄워 시작 상태가 올라올 때까지 기다린다. 정상(1)이 아니면 예외."""
+        if self.attach():
+            self._last_seq = None
+            return True
         code = self._drl_code if self._drl_code is not None else render_resident_drl(regs=self.regs)
         self._last_seq = None             # 새 루프는 기동 전 seq를 실행한 것으로 표시하므로 지난 지령을 잊는다
         # 정적 투입 DRL도 같은 0~23 레지스터를 쓴다. 남은 값을 루프의 시작 정상(1)으로 읽지 않게 먼저 지운다

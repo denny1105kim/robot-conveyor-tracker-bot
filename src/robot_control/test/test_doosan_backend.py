@@ -1,4 +1,4 @@
-"""Doosan 정적 backend 어댑터. **실기 미검증** 코드의 U 시험.
+"""Doosan 정적 backend 어댑터. 실제 로봇에 연결하지 않는다.
 
 팔은 `fakes/doosan.py`(Doosan 단위 대역), 그리퍼는 가짜 상주 루프(`fakes/resident.py`) 위 `GripperSession`이다.
 시간은 FakeClock이고 대기는 시계를 보낸다(실제 시간 없음).
@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -13,11 +14,13 @@ import pytest
 from fakes.clock import FakeClock
 from fakes.doosan import MOVING, STANDBY, FakeDoosanArm
 from fakes.resident import FakeResidentController
-from robot_control.doosan_backend import DoosanBackend, DoosanBackendCfg
-from robot_control.gripper_adapter import GripperAdapter, GripperCfg, PulseTable
+from robot_control.doosan_backend import DoosanBackend, DoosanBackendCfg, DoosanInterceptTransport
+from robot_control.dsr_register_io import DsrError
+from robot_control.gripper_adapter import GripperAdapter, GripperCfg, GripperFault, PulseTable
 from robot_control.gripper_session import GripperSession
 from robot_control.motion_adapter import quat_to_matrix, rotation_error
 from robot_control.resident_transport import ResidentLoopTransport
+from robot_control.intercept_place import move_time_s
 from robot_control.skill_logic import Result, StaticSkillCfg, StaticSkillExecutor
 
 DOWN = (0.0, 1.0, 0.0, 0.0)
@@ -71,7 +74,7 @@ def test_pure_rotation_waits_for_orientation_and_standby():
     assert rotation_error(quat_to_matrix(q), quat_to_matrix(target_q)) <= CFG.reach_tol_rad
 
 
-@pytest.mark.parametrize('drl_state', [0, 2])                          # PLAY(상주 루프 포함)·HOLD
+@pytest.mark.parametrize('drl_state', [0, 2])                          # 우리 루프가 아닌 PLAY·HOLD
 def test_refuses_motion_while_a_drl_program_runs(drl_state):
     backend, arm, _, _ = rig(drl_state=drl_state)
     out = backend.move_line([0.5, 0.0, 0.25], DOWN)
@@ -161,8 +164,8 @@ def test_move_timeout_stops_the_arm():
     out = backend.move_line([0.5, 0.0, 0.25], DOWN)
     assert (out.completed, out.reason_code) == (False, 'MOVE_TIMEOUT')
     assert len(arm.stops) == 1 and arm.robot_state() == STANDBY
-    assert clock.steady_now() - t0 <= 50.0 / 30.0 + CFG.move_timeout_margin_s + CFG.poll_s \
-        + CFG.cancel_stop_timeout_s + 1e-9
+    assert clock.steady_now() - t0 <= move_time_s(0.05, CFG.v_mps, CFG.a_mps2) + CFG.move_timeout_margin_s \
+        + CFG.poll_s + CFG.cancel_stop_timeout_s + 1e-9
 
 
 def test_stop_during_motion_latches_until_reset():
@@ -262,3 +265,74 @@ def test_gripper_failures_are_reported_without_values():
     assert (out.opened, out.width_m, out.reason_code) == (False, None, 'WIDTH')
     g = backend.gripper_close(151)                                      # 전류 상한 밖
     assert (g.width_m, g.holding, g.reason_code) == (None, None, 'CURRENT')
+
+
+# ------------------------------------------------------------------ 상주 루프 중 이동·도달 확인·비동기 투입
+class LoopGripper:
+    """시작한 그리퍼 세션 대역."""
+    started = True
+
+    def __init__(self):
+        self.progress = (False, 0.0175)
+
+    def open_progress(self):
+        if isinstance(self.progress, Exception):
+            raise self.progress
+        return self.progress
+
+
+@pytest.mark.parametrize('drl_state, ok', [(0, True), (2, False)])
+def test_moves_while_our_gripper_loop_plays_but_not_on_hold(drl_state, ok):
+    backend, arm, _, _ = rig(gripper=LoopGripper(), drl_state=drl_state)
+    out = backend.move_line([0.5, 0.0, 0.25], DOWN)
+    assert out.completed is ok and (ok or out.reason_code == 'DRL_BUSY')
+
+
+def reach_rig(joints=(0.0, 0.0, 60.0, 0.0, 0.0, 0.0), **cfg):
+    backend, arm, clock, flags = rig()
+    backend.cfg = replace(CFG, **cfg)
+    arm.ik_joints_deg = lambda posx: list(joints)
+    return backend, arm
+
+
+@pytest.mark.parametrize('target', [[0.76, 0.0, 0.25], [0.5, 0.26, 0.25], [0.5, 0.0, 0.09]])
+def test_targets_outside_the_workspace_are_never_sent(target):
+    backend, arm = reach_rig(workspace_min_m=(0.30, -0.25, 0.10), workspace_max_m=(0.75, 0.25, 0.42))
+    assert backend.move_line(target, DOWN).reason_code == 'OUT_OF_WORKSPACE' and arm.moves == []
+
+
+def test_near_singular_targets_are_never_sent():
+    backend, arm = reach_rig(joints=(0.0, 0.0, 5.0, 0.0, 0.0, 0.0), j3_min_rad=0.1745)
+    assert backend.move_line([0.5, 0.0, 0.25], DOWN).reason_code == 'UNREACHABLE' and arm.moves == []
+    backend, arm = reach_rig(j3_min_rad=0.1745)
+    assert backend.move_line([0.5, 0.0, 0.25], DOWN).completed
+
+
+def test_vertical_moves_use_the_slower_speed():
+    backend, arm = reach_rig(v_vertical_mps=0.01, a_vertical_mps2=0.02)
+    assert backend.move_line([0.5, 0.0, 0.22], DOWN).completed           # 시작 자세 바로 위
+    assert backend.move_line([0.45, 0.0, 0.22], DOWN).completed
+    assert [m[1][0] for m in arm.moves] == pytest.approx([10.0, 30.0])
+
+
+def test_start_move_returns_at_once_and_halt_confirms_the_stop():
+    backend, arm, clock, _ = rig()
+    t0 = clock.steady_now()
+    assert backend.start_move([0.6, 0.0, 0.2], DOWN, 0.1, 0.3) == ''
+    assert clock.steady_now() == t0 and arm.moves[0][1][0] == pytest.approx(100.0)
+    clock.advance(0.5)
+    assert backend.halt() and arm.robot_state() == STANDBY
+    assert backend.move_line([0.5, 0.0, 0.25], DOWN).completed           # halt는 정지 유지를 걸지 않는다
+
+
+def test_open_progress_separates_a_failed_write_from_a_failed_read():
+    gripper = LoopGripper()
+    backend, _, _, _ = rig(gripper=gripper)
+    t = DoosanInterceptTransport(backend, DOWN, None, 0.28)
+    assert t.open_progress() == ('OPENING', 0.0175)
+    gripper.progress = (True, 0.037)
+    assert t.open_progress() == ('OPENED', 0.037)
+    gripper.progress = GripperFault('RESIDENT_WRITE_FAILED')
+    assert t.open_progress()[0] == 'FAILED'
+    gripper.progress = DsrError('SERVICE_TIMEOUT')
+    assert t.open_progress()[0] == 'OPENING'

@@ -122,3 +122,28 @@ def test_config_validation():
         DsrMotionClient(FakeCaller(), call_timeout_s=0.0)
     with pytest.raises(ValueError):
         DsrMotionClient(FakeCaller(), stop_mode=4)
+
+
+def test_all_zero_pose_is_read_again_and_never_returned():
+    c, caller = client()
+    replies = [[0.0] * 7, [500.0, 0.0, 300.0, 0.0, 180.0, 0.0, 2.0]]
+    call = caller.call
+
+    def flaky(srv_type, name, timeout_s, **fields):
+        caller.posx_data = replies.pop(0) if len(replies) > 1 else replies[0]
+        return call(srv_type, name, timeout_s, **fields)
+    caller.call = flaky
+    assert c.current_posx()[0] == 500.0
+    replies[:] = [[0.0] * 7]
+    with pytest.raises(DsrError, match='SERVICE_BAD_RESPONSE'):
+        c.current_posx()
+
+
+def test_ik_retries_an_empty_solution():
+    c, caller = client()
+    replies = [[0.0] * 6, [1.0, 2.0, 60.0, 0.0, 5.0, 0.0]]
+    caller.call = lambda *_a, **_k: SimpleNamespace(conv_posj=replies.pop(0), success=True)
+    assert c.ik_joints_deg([500.0, 0.0, 300.0, 0.0, 180.0, 0.0])[2] == 60.0
+    replies[:] = [[0.0] * 6] * 3
+    with pytest.raises(DsrError):
+        c.ik_joints_deg([500.0, 0.0, 300.0, 0.0, 180.0, 0.0])

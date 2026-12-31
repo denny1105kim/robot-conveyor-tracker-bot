@@ -167,6 +167,11 @@ def speed_si_to_doosan(lin_mps, ang_radps) -> list[float]:
     return [float(v * MM_PER_M) for v in lin] + [float(v * DEG_PER_RAD) for v in ang]
 
 
+def joint_deg_to_rad(deg: float) -> float:
+    """Doosan 관절각 [deg] → [rad]."""
+    return math.radians(float(deg))
+
+
 def accel_si_to_doosan(lin_mps2: float, ang_radps2: float) -> list[float]:
     """선가속도 m/s²·각가속도 rad/s² → Doosan `acc` [mm/s², deg/s²](speedl·servol 스트림)."""
     return [_finite(lin_mps2, 'lin_mps2') * MM_PER_M, _finite(ang_radps2, 'ang_radps2') * DEG_PER_RAD]

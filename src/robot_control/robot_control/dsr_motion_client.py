@@ -1,6 +1,7 @@
-"""Doosan 단위 팔 client(`doosan_backend.DoosanMotionClient`) over Doosan 드라이버 서비스. **실기 미검증.**
+"""Doosan 단위 팔 client(`doosan_backend.DoosanMotionClient`) over Doosan 드라이버 서비스.
 
-`robot_controller_node`에 연결하지 않는다. 서비스 이름은 OFF-2 드라이버(`doosan-robot2`)와 `static_pick_place.doosan_client`·`tools/bench/stream_bench.py`가 쓴 것과 같다.
+`robot_controller_node`가 `backend:=doosan`일 때 쓴다.
+서비스 이름은 OFF-2 드라이버(`doosan-robot2`)와 `static_pick_place.doosan_client`·`tools/bench/stream_bench.py`가 쓴 것과 같다.
 
 - `<ns>/motion/move_line`: `pos` [mm×3, deg ZYZ×3], `vel` [mm/s, deg/s], `acc` [mm/s², deg/s²], `time` 0, `radius` 0,
   `ref` 0(DR_BASE), `mode` 0(절대), `blend_type` 0, `sync_type` 1(ASYNC: 지령을 받으면 이동 완료를 기다리지 않고 응답).
@@ -8,6 +9,8 @@
   길이·이름이 드라이버에 그대로 갈 수 있기 때문이다.
 - `<ns>/motion/move_stop(stop_mode)`: 기본 2(soft stop, `tools/bench/stream_bench.py`와 같음).
 - `<ns>/aux_control/get_current_posx(ref=0)`: `task_pos_info[0].data`의 앞 6개(7번째는 solution space).
+  드라이버가 가끔 모두 0인 위치를 준다(2026-11-14 현장). 0이면 다시 읽고, 계속 0이면 실패다.
+- `<ns>/motion/ikin(pos, sol_space=2, ref=0)`: 도달 확인용 관절각. 모두 0이면 IK 응답 실패로 보고 다시 묻는다.
 - `<ns>/system/get_robot_state`, `<ns>/drl/get_drl_state`.
 
 서비스 호출은 `dsr_register_io.ServiceCaller`(노드에서는 `RosServiceCaller` 하나를 `DsrRegisterIO`와 함께 쓴다)가 한다.
@@ -27,9 +30,13 @@ MOTION_SERVICES = {
     'current_posx': ('GetCurrentPosx', 'aux_control/get_current_posx'),
     'robot_state': ('GetRobotState', 'system/get_robot_state'),
     'drl_state': ('GetDrlState', 'drl/get_drl_state'),
+    'ikin': ('Ikin', 'motion/ikin'),
+    'robot_mode': ('GetRobotMode', 'system/get_robot_mode'),
 }
 REF_BASE = 0
 MOVE_MODE_ABS = 0
+IK_SOLUTION_SPACE = 2                 # static_pick_place.doosan_client.ik_joints와 같은 자세 해
+READ_TRIES = 3
 SYNC_TYPE_ASYNC = 1
 STOP_MODE_SOFT = 2                    # MoveStop.srv: 0 QSTOP_STO, 1 QSTOP, 2 soft stop, 3 HOLD
 
@@ -48,7 +55,7 @@ def _floats(values, n: int, name: str) -> list[float]:
 
 
 class DsrMotionClient:
-    """`DoosanMotionClient` 구현. **실기 미검증.**"""
+    """`DoosanMotionClient` 구현."""
 
     def __init__(self, caller: ServiceCaller, namespace: str = 'dsr01', srv_types: Mapping | None = None,
                  call_timeout_s: float = 1.0, stop_mode: int = STOP_MODE_SOFT):
@@ -61,6 +68,12 @@ class DsrMotionClient:
         self._types = dict(srv_types) if srv_types is not None else None
         self.call_timeout_s = float(call_timeout_s)
         self.stop_mode = stop_mode
+
+    def services(self) -> list[tuple]:
+        """부를 서비스의 (형식, 이름). `RosServiceCaller.prepare`에 넘긴다."""
+        if self._types is None:
+            self._types = dsr_motion_service_types()
+        return [(self._types[k], f'{self.ns}/{name}') for k, (_, name) in MOTION_SERVICES.items()]
 
     def _call(self, key: str, **fields):
         if self._types is None:
@@ -93,15 +106,32 @@ class DsrMotionClient:
 
     # ------------------------------------------------------------ 읽기
     def current_posx(self) -> list[float]:
-        res = self._read('current_posx', ref=REF_BASE)
-        info = list(getattr(res, 'task_pos_info', None) or [])
-        data = [float(v) for v in info[0].data] if info else []
-        if len(data) < 6 or not all(math.isfinite(v) for v in data[:6]):
-            raise DsrError('SERVICE_BAD_RESPONSE', f'get_current_posx: {data!r}')
-        return data[:6]
+        data: list[float] = []
+        for _ in range(READ_TRIES):
+            res = self._read('current_posx', ref=REF_BASE)
+            info = list(getattr(res, 'task_pos_info', None) or [])
+            data = [float(v) for v in info[0].data][:6] if info else []
+            if len(data) < 6 or not all(math.isfinite(v) for v in data):
+                raise DsrError('SERVICE_BAD_RESPONSE', f'get_current_posx: {data!r}')
+            if any(data):
+                return data
+        raise DsrError('SERVICE_BAD_RESPONSE', f'get_current_posx: {data!r}')
+
+    def ik_joints_deg(self, posx) -> list[float]:
+        """목표 posx의 관절각 [deg]. 풀지 못하면 `DsrError`."""
+        pos = _floats(posx, 6, 'posx')
+        for _ in range(READ_TRIES):
+            joints = [float(v) for v in self._read('ikin', pos=pos, sol_space=IK_SOLUTION_SPACE,
+                                                   ref=REF_BASE).conv_posj]
+            if len(joints) == 6 and all(math.isfinite(v) for v in joints) and any(abs(v) > 1e-9 for v in joints):
+                return joints
+        raise DsrError('SERVICE_BAD_RESPONSE', 'ikin')
 
     def robot_state(self) -> int:
         return int(self._read('robot_state').robot_state)
+
+    def robot_mode(self) -> int:
+        return int(self._read('robot_mode').robot_mode)
 
     def drl_state(self) -> int:
         return int(self._read('drl_state').drl_state)

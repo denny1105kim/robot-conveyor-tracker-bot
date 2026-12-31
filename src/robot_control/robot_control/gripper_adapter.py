@@ -487,6 +487,23 @@ class GripperAdapter:
         self._prepared = (pulse, current)
         return pulse
 
+    def trigger_prepared(self) -> None:
+        """예약한 열기를 트리거 1회로 실행하고 바로 돌아온다(읽기 없음). 결과는 `open_progress`로 본다."""
+        self._require_started()
+        if self._prepared is None:
+            raise PreconditionError('NOT_ARMED')
+        self._prepared = None
+        if not self.transport.trigger():
+            raise GripperFault('TRIGGER_FAILED')
+
+    def open_progress(self) -> tuple[bool, float]:
+        """마지막 지령의 (그리퍼가 실행함, 측정 폭 [m]). 지령이 그리퍼에 쓰이지 않았으면 GripperFault."""
+        status = getattr(self.transport, 'last_command', None)
+        executed, result = (status() if status is not None else None) or (True, 0)
+        if executed and result != 0:
+            raise GripperFault('RESIDENT_WRITE_FAILED', detail=f'result={result}')
+        return executed, self.table.pulse_to_width(self._read_present_pulse())
+
     def close(self, current_limit_ma: int) -> GripResult:
         self._require_started()
         current = self._validate_current(current_limit_ma)
