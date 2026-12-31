@@ -120,7 +120,7 @@ for pkg in orchestrator robot_control calibration tracking intercept_planner vis
 done
 ```
 
-장비 없이 돕니다. 가상 드라이버 시험(`src/drop_bringup/test/test_site_pipeline.py`)은 `dsr_msgs2`가 빌드돼 있을 때만 돕니다.
+장비 없이 돕니다. 가상 드라이버 시험(`src/drop_bringup/test/test_site_pipeline.py`)은 `dsr_msgs2`가 빌드돼 있을 때만 돌고, 실시간 시험이라 `-m realtime_pc`로 따로 돌립니다.
 
 ## 한계
 

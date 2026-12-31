@@ -107,8 +107,8 @@ def depth_rig(tmp_path):
                                'depth_inside_fusion': 'either', 'h_rim_m': .022})
 
 
-def request(client_node, seconds=2.):
-    req = DetectObjects.Request(region=1, object_class=1, min_count=1, stable_window=.5)
+def request(client_node, seconds=2., window=.5):
+    req = DetectObjects.Request(region=1, object_class=1, min_count=1, stable_window=window)
     req.deadline = (client_node.get_clock().now() + Duration(seconds=seconds)).to_msg()
     return req
 
@@ -194,7 +194,8 @@ def test_lifecycle_topics_and_heartbeat(rig):
     assert all(b.node_name == 'vision_node' for b in beats)
     assert all(b.seq > a.seq for a, b in zip(beats, beats[1:]))
     wait_for(lambda: any(b.detail == 'FRAME_STALE' for b in beats))
-    future = client.call_async(request(cn, 2.))
+    # 앞의 두 프레임 간격이 우연히 0.5 s면 바로 OK가 난다. 채울 수 없는 창으로 기다리게 한다
+    future = client.call_async(request(cn, 4., window=2.9))
     time.sleep(.05)
     node.trigger_deactivate()
     wait_for(future.done)

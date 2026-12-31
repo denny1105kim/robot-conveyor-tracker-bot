@@ -11,8 +11,17 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 
 RESULTS = ('SUCCESS', 'FAILURE', 'UNKNOWN', 'CANCELED', 'SAFE_ABORT', 'PROTECTIVE_STOP', 'NOT_ATTEMPTED')
+
+SETTLE_S = 2.0          # 이 노드가 접속하는 동안 다른 노드의 발행이 잠깐 밀린다. 가라앉은 뒤에 시작한다
+HINTS = {
+    'PROTECTIVE_STOP': '로봇이 정지 상태로 묶였습니다. 현장을 확인한 뒤 정지를 풀고 --resume으로 다시 시작하세요:\n'
+                       '  ros2 param set /robot_controller_node stop_release_reason "확인한 내용"',
+    'NOT_ATTEMPTED': '시작 조건이 맞지 않거나 뚜껑을 잡지 못했습니다. 확인 대기 중이면 --resume "사유"를 주세요.',
+    '': '현장을 확인한 뒤 --resume "사유"로 다시 시작하세요.',
+}
 
 
 def summarize(results: list[tuple[str, float]]) -> str:
@@ -55,6 +64,7 @@ def main(argv=None) -> int:
         if not client.wait_for_server(timeout_sec=5.0):
             print('drop_task 서버가 없습니다. real.launch.py를 먼저 띄우세요', file=sys.stderr)
             return 2
+        time.sleep(SETTLE_S)
         for i in range(args.count):
             goal = DropTask.Goal(mode=DropTask.Goal.MODE_INTERCEPT, max_belt_speed=args.max_belt_speed_mps,
                                  timeout=args.timeout_s, max_passes=args.max_passes)
@@ -80,6 +90,7 @@ def main(argv=None) -> int:
             print(f'[{i + 1}/{args.count}] {name} {res.reason_code} {res.cycle_time:.1f}초 '
                   f'(보낸 통과 {res.passes_skipped})', flush=True)
             if name not in ('SUCCESS', 'UNKNOWN'):
+                print(HINTS.get(name, HINTS['']), file=sys.stderr)
                 break
         print(summarize(results))
         if results[-1][0] in ('SUCCESS', 'UNKNOWN'):            # 돌을 쥐지 않은 채 끝났다: 원위치로

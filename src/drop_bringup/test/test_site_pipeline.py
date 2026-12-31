@@ -1,6 +1,7 @@
 """고정 해제점 방식(MODE_INTERCEPT)의 전체 파이프라인. 현장 설정 파일(config/)과 실제 노드로 돌리고 세계만 흉내 낸다.
 
 - backend:=doosan + 가상 드라이버: 공깃돌이 실제로 뚜껑 안에 떨어지는지까지 본다. `dsr_msgs2`가 있을 때만 돈다.
+  새 노드가 접속하는 순간 heartbeat가 0.3 s를 넘게 밀리면 감시 노드가 세우므로 판정은 PC에서 한다(realtime_pc).
 - backend:=fake: 드라이버 없이 단계 순서와 해제 시각을 본다.
 """
 import os
@@ -123,6 +124,7 @@ def test_fake_backend_releases_when_the_cap_arrives(site):
     assert not s.robot[-1][1].holding
 
 
+@pytest.mark.realtime_pc
 def test_doosan_backend_drops_two_stones_into_the_cap(site):
     pytest.importorskip('dsr_msgs2')
     s = site('doosan', speed_mps=0.035)
@@ -135,6 +137,7 @@ def test_doosan_backend_drops_two_stones_into_the_cap(site):
     assert abs(s.world.tcp()[1] - 0.16) < 0.002                             # 벨트 옆으로 비켜섰다
 
 
+@pytest.mark.realtime_pc
 def test_drop_task_tool_moves_every_stone_and_parks(site):
     """빠른 벨트에서 tools/robot/drop_task.py로 두 개를 넣고 원위치로 돌아온다."""
     pytest.importorskip('dsr_msgs2')
@@ -148,6 +151,7 @@ def test_drop_task_tool_moves_every_stone_and_parks(site):
     assert abs(s.world.tcp() - [0.373, 0.0, 0.405]).max() < 0.002
 
 
+@pytest.mark.realtime_pc
 def test_doosan_protective_stop_ends_the_cycle_and_blocks_the_next(site):
     pytest.importorskip('dsr_msgs2')
     s = site('doosan')
@@ -161,6 +165,7 @@ def test_doosan_protective_stop_ends_the_cycle_and_blocks_the_next(site):
     assert s.result(s.drop(), 20.0).result == DropTask.Result.NOT_ATTEMPTED
 
 
+@pytest.mark.realtime_pc
 def test_doosan_cancel_while_waiting_puts_the_stone_back(site):
     pytest.importorskip('dsr_msgs2')
     s = site('doosan')
