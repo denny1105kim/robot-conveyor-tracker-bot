@@ -7,7 +7,8 @@
 
 쓰는 것: 공깃돌 검출·직선 이동(`static_pick_place`), 그리퍼 상주 루프의 예약 → 트리거
 (`robot_control.resident_transport`), vision_node의 실시간 뚜껑 검출(`objects/detections`).
-tracker·planner는 쓰지 않는다: 2.8 s 앞 예측은 벨트 속도가 바뀌면 1 s 넘게 틀렸고(−1.42~+0.85 s), 빠른 벨트에서
+도착 예측·판정은 파이프라인(MODE_INTERCEPT)과 같은 모듈이다. tracker와 벨트를 따라가는 계획은 쓰지 않는다:
+2.8 s 앞 예측은 벨트 속도가 바뀌면 1 s 넘게 틀렸고(−1.42~+0.85 s), 빠른 벨트에서
 planner의 해제 지점은 팔이 틀어지는 x > 0.70 m에 놓였다. 대신 해제 x를 고정하고 검출로 도착 시각만 맞춘다.
 
   # 계획만(로봇·그리퍼 지령 없음): 고른 공깃돌·IK, 계획, 도착 시각 예측이 실제 통과와 얼마나 맞는지
@@ -35,27 +36,14 @@ import time
 
 import numpy as np
 
+from intercept_planner.arrival import arrival_estimate, crossing, last_pass_model
+from robot_control.intercept_place import move_time_s
+from vision.verifier import judge_passage as judge
+
 RELEASE_X_MAX_M = 0.685   # 이보다 멀면 제어기 특이점 처리로 경로가 틀어진다(2026-11-14: x 0.690 상승 1.7 mm 모자람,
                           # x 0.6975 해제 지점 2.4 mm 모자람, x 0.695 수직 상승이 x로 5 mm 밀림). x ≤ 0.676은 4회 모두 정상
 MAT_Y_MAX_M = 0.02        # 매트 공깃돌 y 상한. 매트와 벨트 사이 빨간 LED 오검출(y ≈ +0.047 m, 2026-11-14)을 막는다
 CLASS_CAP, REGION_BELT = 2, 2
-
-
-def crossing(samples, x_line: float):
-    """(t, x, y) 표본에서 x가 x_line을 처음 넘는 시각과 그때 y를 선형 보간한다. 넘지 않으면 None."""
-    s = sorted(samples)
-    for (t0, x0, y0), (t1, x1, y1) in zip(s, s[1:]):
-        if (x0 - x_line) * (x1 - x_line) <= 0 and x0 != x1:
-            a = (x_line - x0) / (x1 - x0)
-            return t0 + a * (t1 - t0), y0 + a * (y1 - y0)
-    return None
-
-
-def move_time_s(dist_m: float, v_mps: float, a_mps2: float) -> float:
-    """사다리꼴 속도 직선 이동 시간(가감속 포함)."""
-    if dist_m <= v_mps * v_mps / a_mps2:
-        return 2.0 * np.sqrt(dist_m / a_mps2)
-    return dist_m / v_mps + v_mps / a_mps2
 
 
 def log(event: str, **fields) -> None:
@@ -66,97 +54,6 @@ def log(event: str, **fields) -> None:
 class SteadyClock:
     def steady_now(self) -> float:
         return time.monotonic()
-
-
-ROLLER_END_X_M = 0.56     # 이보다 상류에서는 뚜껑이 롤러를 돌아 올라오는 중이라 x 속도가 약 30 mm/s로 보인다
-ROLLER_V_MPS = 0.030      # (2026-11-14 통과 9회: 0.545~0.56 구간 24~32 mm/s, 그 뒤 50 mm/s)
-
-
-def arrival_estimate(points, rel_x: float, rel_y: float, now: float, window_s: float = 1.0, min_points: int = 8,
-                     max_age_s: float = 0.35, t_stop: float | None = None, min_span_s: float = 0.3,
-                     v_prior: float | None = None):
-    """뚜껑 검출 (stamp, x, y, ...)로 x = rel_x 도착 시각을 낸다.
-
-    해제 지점 상류(x < rel_x − 3 mm)이고 벨트 선(|y − rel_y| < 20 mm)에 있는 최근 window_s의 검출만 쓴다. t_stop이
-    있으면 그보다 이른 검출만 쓴다(팔이 벨트를 가리기 시작한 뒤의 검출은 중심이 밀린다). 낡았으면(max_age_s) None.
-
-    v_prior(지난 통과 전체의 평균 속도)가 있으면 지금 위치(마지막 다섯 검출의 중앙값)에서 그 속도로 계산한다.
-    통과 9회, 도착 1.15 s 전 기준: 이 방법 오차 최대 0.045 s, 최근 1 s 직선 맞춤은 최대 0.092 s였다
-    (벨트 속도가 40 mm 구간마다 ±4 mm/s 맥동해서 짧은 구간의 기울기가 흔들린다). 다만 최근 검출의 기울기가
-    v_prior와 12 mm/s 넘게 다르면 벨트 속도가 바뀐 것으로 보고 직선 맞춤을 쓴다. v_prior가 없으면 직선 맞춤만 쓴다
-    (검출 min_points개·min_span_s 이상, 잔차 3 mm 이하, 속도 8~150 mm/s).
-    """
-    end = now if t_stop is None else min(now, t_stop)
-    pts = [(q[0], q[1]) for q in points
-           if end - window_s <= q[0] <= end and q[1] < rel_x - 0.003 and abs(q[2] - rel_y) < 0.02]
-    if not pts or end - pts[-1][0] > max_age_s:
-        return None
-    t = np.array([q[0] for q in pts])
-    x = np.array([q[1] for q in pts])
-    fit = None
-    past = x >= ROLLER_END_X_M + 0.005
-    if int(past.sum()) >= min_points and t[past][-1] - t[past][0] >= min_span_s:
-        tp, xp = t[past], x[past]
-        a, b = np.polyfit(tp - tp[-1], xp, 1)
-        if 0.008 <= a <= 0.15 and float(np.sqrt(np.mean((xp - (a * (tp - tp[-1]) + b)) ** 2))) <= 0.003:
-            fit = {'t_arrive': float(tp[-1] + (rel_x - b) / a), 'v': float(a), 'n': int(past.sum()),
-                   't_last': float(t[-1]), 'x_last': float(b), 'prior': False}
-    if v_prior is None:
-        return fit
-    if fit is not None and abs(fit['v'] - v_prior) > 0.012:
-        return fit
-    if len(pts) < 3:
-        return None
-    k = min(5, len(pts))
-    t_ref, x_ref = float(np.median(t[-k:])), float(np.median(x[-k:]))
-    roller = max(0.0, ROLLER_END_X_M - x_ref)
-    t_arrive = t_ref + roller / ROLLER_V_MPS + (rel_x - x_ref - roller) / v_prior
-    return {'t_arrive': t_arrive, 'v': float(v_prior), 'n': len(pts), 't_last': float(t[-1]), 'x_last': x_ref,
-            'prior': True}
-
-
-def judge(flags, t_fire: float, x_min: float, min_frames: int = 5, window_s: float = 6.0) -> dict:
-    """트리거 뒤 뚜껑이 그리퍼 아래를 벗어난 구간(x > x_min)의 stone_inside 표시로 판정한다.
-
-    flags: (stamp, x, stone_inside, stone_inside_valid). drop_analyze.py와 같은 기준:
-    SUCCESS = 참 5개 이상이고 판정 가능한 프레임의 60% 이상, MISS = 거짓 5개 이상이고 참 2개 미만, 그 밖 UNKNOWN.
-    트리거 뒤 window_s까지만 센다: 다음 바퀴에는 같은 뚜껑이 빈 채로 다시 지나간다(한 바퀴는 11 s 이상).
-    """
-    seen = [(si, sv) for t, x, si, sv in flags if t_fire < t <= t_fire + window_s and x > x_min]
-    si_true = sum(1 for si, sv in seen if sv and si)
-    si_false = sum(1 for si, sv in seen if sv and not si)
-    if si_true >= min_frames and si_true >= 0.6 * (si_true + si_false):
-        result = 'SUCCESS'
-    elif si_false >= min_frames and si_true < 2:
-        result = 'MISS'
-    else:
-        result = 'UNKNOWN'
-    return {'result': result, 'si_true': si_true, 'si_false': si_false}
-
-
-def last_pass_model(points, x_lo: float = 0.56, x_hi: float = 0.76, min_points: int = 20, min_span_m: float = 0.06):
-    """가장 최근에 x_lo~x_hi를 지나간 통과의 속도 v, 벨트 선 y, 테두리 높이 z. points: (stamp, x, y, z). 없으면 None."""
-    pts = [q for q in points if x_lo <= q[1] <= x_hi]
-    if not pts:
-        return None
-    clusters, cur = [], [pts[-1]]
-    for q in reversed(pts[:-1]):
-        if cur[-1][0] - q[0] > 1.0:
-            clusters.append(cur)
-            cur = [q]
-        else:
-            cur.append(q)
-    clusters.append(cur)
-    for c in clusters:                               # 최근 통과부터
-        c = c[::-1]
-        if len(c) < min_points or c[-1][1] - c[0][1] < min_span_m:
-            continue
-        t = np.array([q[0] for q in c])
-        v = float(np.polyfit(t - t[0], np.array([q[1] for q in c]), 1)[0])
-        if 0.008 <= v <= 0.15:
-            return {'v': v, 'y': float(np.median([q[2] for q in c])), 'z': float(np.median([q[3] for q in c])),
-                    'n': len(c), 't': float(c[-1][0])}
-    return None
 
 
 def main(argv=None) -> int:
