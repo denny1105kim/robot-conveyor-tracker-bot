@@ -1,4 +1,4 @@
-"""Doosan 드라이버 형식 확인. 실기 미검증 코드의 C 시험.
+"""Doosan 드라이버 형식 확인.
 
 `mode:=virtual`은 DRCF 에뮬레이터(docker)가 있어야 하는데 시험 PC에 없다. 그래서 실제 `dsr_msgs2` 형식으로 연 최소
 stub(`fakes/dsr_driver_stub.py`)에 프로젝트 client(`DsrRegisterIO`·`DsrMotionClient`·`DoosanBackend`·

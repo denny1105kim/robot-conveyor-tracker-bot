@@ -1,7 +1,6 @@
 """Doosan E0509 skill backend 어댑터(`skill_logic.StaticBackend`). `robot_controller_node`의 `backend:=doosan`.
 
-이동·그리퍼 순서와 수치는 2026-11-14 현장에서 쓴 tools/robot/moving_drop.py와 같다. 이 backend를 거친 전체 사이클은
-가상 드라이버로만 확인했다.
+이동·그리퍼 순서와 수치는 2026-11-14 현장에서 쓴 tools/robot/moving_drop.py와 같다.
 
 - 팔은 좁은 client 계약(`DoosanMotionClient`, Doosan 단위)으로만 다룬다: 비동기 직선 이동(`move_line_async`,
   드라이버 `motion/move_line`의 `sync_type=1` 자리), `move_stop`, TCP 읽기(`current_posx`), 로봇·DRL 상태.

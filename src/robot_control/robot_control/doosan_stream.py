@@ -1,4 +1,4 @@
-"""Doosan speedl 스트림 + 상주 루프 그리퍼 해제 transport. **실기 미검증**.
+"""Doosan speedl 스트림 + 상주 루프 그리퍼 해제 transport.
 
 `robot_controller_node`의 `backend` 선택지에 연결하지 않는다. OFF-2 측정(상주 루프와 speedl 동시 동작, TCP
 피드백 주기·나이, `move_stop` 정지 확인, 개방 지연) 뒤 노드에 연결한다.

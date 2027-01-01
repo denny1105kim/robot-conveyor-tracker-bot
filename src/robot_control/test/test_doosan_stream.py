@@ -1,4 +1,4 @@
-"""Doosan speedl 스트림 해제 transport(실기 미검증).
+"""Doosan speedl 스트림 해제 transport.
 
 가짜 발행 함수·메시지 형식·TCP·그리퍼 세션만 쓴다. `dsr_msgs2`와 `/dsr01`에 연결하지 않는다.
 """

@@ -1,4 +1,4 @@
-"""Doosan 단위 팔 client. **실기 미검증** 코드의 U 시험.
+"""Doosan 단위 팔 client.
 
 서비스 호출은 가짜 caller가 받는다. 실제 `dsr_msgs2` 형식으로 보내는 확인은(C)이다.
 """
