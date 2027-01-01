@@ -2,8 +2,6 @@
 
 # Conveyor Tracker Bot
 
-움직이는 컨베이어 위의 병뚜껑에 공깃돌을 넣는 로봇팔
-
 ![ROS 2](https://img.shields.io/badge/ROS_2-Jazzy-22314E?style=flat-square&logo=ros&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
 ![OpenCV](https://img.shields.io/badge/OpenCV-5C3EE8?style=flat-square&logo=opencv&logoColor=white)
@@ -13,8 +11,6 @@
 | 한 사이클 (4배속) | 투입 순간 |
 |:---:|:---:|
 | ![한 사이클](media/cycle_4x.gif) | ![투입 순간](media/drop_closeup.gif) |
-
-[한 개](media/one_stone.mp4) · [연속 두 개](media/two_stones_continuous.mp4) · [연속 다섯 개](media/five_stones_continuous_2x.mp4) · [조작 화면](media/gui_move_all_4x.mp4)
 
 </div>
 
@@ -79,27 +75,6 @@ ros2 launch drop_bringup camera.launch.py enable_depth:=false
 ros2 launch drop_bringup real.launch.py robot_backend:=doosan
 python3 tools/robot/drop_task.py --count 3
 ```
-
-<details>
-<summary>버튼 화면, depth, 테스트</summary>
-
-```bash
-# 버튼 화면 (real.launch.py 대신 실행)
-ros2 launch drop_bringup replay.launch.py use_sim_time:=false rviz:=true vision_params_file:=config/vision_node.yaml
-tools/robot/drop_ui.sh
-
-# depth 사용
-ros2 launch drop_bringup camera.launch.py align_depth:=true
-ros2 launch drop_bringup replay.launch.py use_sim_time:=false vision_params_file:=config/vision_node_depth.yaml
-
-# 테스트
-python3 -m pytest tools -m "not realtime_pc"
-python3 -m pytest src/<패키지>/test -m "not realtime_pc"
-```
-
-현장 설정은 `config/`에 있습니다. 카메라나 로봇을 옮기면 다시 보정해야 합니다.
-
-</details>
 
 ## 팀
 
